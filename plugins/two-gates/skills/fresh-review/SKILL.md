@@ -1,6 +1,6 @@
 ---
 name: fresh-review
-description: Reviews a diff against its plan with fresh eyes, in a subagent that has not seen the conversation. Use it at gate 2, after gate-diff and before the report, and again whenever the diff is rewritten.
+description: Independent review of finished work. Compares a diff file with its plan file through a reader that has not seen the conversation, and lists what does not match. Use it whenever a diff has to be checked against a plan, at gate 2 and again if the diff is rewritten. It starts the fresh-reviewer agent with the right instructions, so use this skill instead of calling that agent directly.
 argument-hint: "<plan-file> <diff-file>"
 arguments: plan diff
 context: fork

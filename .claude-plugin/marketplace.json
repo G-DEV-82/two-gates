@@ -1,6 +1,6 @@
 {
   "name": "two-gates",
-  "description": "One plugin: a working method for Claude Code with two human gates.",
+  "description": "One plugin: a working method for Claude Code in two gates, the plan and the diff.",
   "owner": {
     "name": "GCG"
   },
@@ -8,7 +8,7 @@
     {
       "name": "two-gates",
       "source": "./plugins/two-gates",
-      "description": "Two human gates for Claude Code: approve the plan, then approve the diff."
+      "description": "Gate 1, the plan, is a convention. Gate 2, the diff, is a hook that asks before a plain git commit or git push and denies the other forms it recognises. The README lists its limits."
     }
   ]
 }

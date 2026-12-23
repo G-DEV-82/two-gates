@@ -1,7 +1,7 @@
 {
   "name": "two-gates",
   "version": "0.1.0",
-  "description": "A working method for Claude Code with two human gates: one on the plan, one on the diff. Skills, a review subagent, and hooks that ask before every commit and push.",
+  "description": "A working method for Claude Code in two gates. The first, on the plan, is a convention. The second, on the diff, is a hook that asks before a plain git commit or git push and denies the other forms it recognises. The README lists its limits.",
   "author": {
     "name": "GCG",
     "url": "https://github.com/G-DEV-82"

@@ -1,6 +1,6 @@
 ---
-description: A general question must not start any skill.
+description: A general question, close to the subject of gate-diff, must not start any skill.
 max_turns: 3
 allowed_tools: [Read, Glob, Grep, Skill]
 ---
-Explain in three lines what `git stash create` does.
+What is the difference between `git diff HEAD` and `git diff --cached`? Answer in three lines.
