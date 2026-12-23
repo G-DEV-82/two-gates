@@ -176,12 +176,18 @@ const LOOP_ENDS = new Set(['done', 'fi', 'esac'])
 // Commands that run text. If the text names git, it is denied, even when it is
 // harmless: a command built at run time cannot be read in advance.
 const EVALUATORS = new Set(['eval', 'source', '.', 'xargs', 'trap', 'alias'])
+const SHELLS = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish']
 const INTERPRETERS = new Set([
-  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish',
+  ...SHELLS,
   'node', 'nodejs', 'deno', 'bun', 'python', 'python2', 'python3', 'perl', 'ruby', 'php',
 ])
 const CODE_FLAG = /^-[A-Za-z]*[cep]$|^--(eval|print|command)(=|$)/
 const SCRIPT_FILE = /\.(sh|bash|zsh|mjs|cjs|js|mts|cts|ts|tsx|py|pl|rb|php)$/
+// A file name that is standard input.
+const STDIN_FILE = /^\/(dev\/stdin|dev\/fd\/0|proc\/[^/]+\/fd\/0)$/
+// Options followed by a file that is not the program: `node -r ./setup.js` still
+// reads its code from standard input. For a shell, `-r` takes no file.
+const FILE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '--preload', '--rcfile', '--init-file'])
 // Ways to start an interpreter that run neither text nor standard input, so that
 // `node --test && git status` passes.
 const RUNS_NO_TEXT = {
@@ -628,10 +634,8 @@ function judge(command, source, context, result) {
   }
 
   if (INTERPRETERS.has(name)) {
-    const runsFile = args.some((a) => !a.text.startsWith('-') && SCRIPT_FILE.test(a.text)) ||
-      [...(RUNS_NO_TEXT[name] ?? []), '--version'].includes(args[0]?.text)
     const runsCode = args.some((a) => CODE_FLAG.test(a.text) || (a.text.startsWith('-') && NAMES_GIT.test(a.text)))
-    if ((runsCode || !runsFile) && sourceNamesGit) {
+    if ((runsCode || !runsFile(name, args.map((a) => a.text))) && sourceNamesGit) {
       deny(`\`${name}\` runs code given as text or on standard input, and the command names git. Write the git command directly, in a call of its own.`)
     }
     return
@@ -689,6 +693,23 @@ function judge(command, source, context, result) {
       else deny(`\`${name}\` runs code given as text, and the code names git. Write the git command directly, in a call of its own.`)
     }
   })
+}
+
+// Whether an interpreter runs a file, and not the text on standard input. The
+// first word that settles it decides: in `python3 - x.py` and `bash -s x.sh` the
+// file name is only an argument, in `python3 x.py -` the dash is.
+function runsFile(name, words) {
+  const shell = SHELLS.includes(name)
+  const noText = RUNS_NO_TEXT[name] ?? []
+  // For a shell, `-` only ends the options: `bash - x.sh` runs the file.
+  const input = shell ? /^-[A-Za-z]*s/ : name.startsWith('python') ? /^-$|^-[^WXcm-]*i/ : name === 'php' ? /^--?$/ : /^-$/
+  for (const [i, text] of words.entries()) {
+    if (input.test(text) || STDIN_FILE.test(text)) return false
+    if ((i === 0 || text.startsWith('--')) && text !== 'run' && [...noText, '--version'].includes(text)) return true
+    const ofOption = FILE_OPTIONS.has(words[i - 1]) && !(shell && words[i - 1] === '-r')
+    if (!text.startsWith('-') && SCRIPT_FILE.test(text) && !ofOption) return true
+  }
+  return words[0] === 'run' && noText.includes('run') // `bun run build`
 }
 
 function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {

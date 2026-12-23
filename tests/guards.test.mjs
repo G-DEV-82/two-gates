@@ -449,6 +449,69 @@ describe('text given to a launcher on standard input', PARALLEL, () => {
   )
 })
 
+describe('a shell told to read standard input, with a script name as argument', PARALLEL, () => {
+  denied(
+    "echo 'git push' | bash -s x.sh",
+    "echo 'git push' | sh -s x.sh",
+    "echo 'git push' | zsh -s x.sh",
+    "echo 'git push' | dash -s x.sh",
+    "echo 'git push' | bash -s -- x.sh",
+    "echo 'git push' | bash -xs x.sh",
+    "echo 'git push' | bash -o pipefail -s x.sh",
+    "bash -s x.sh <<< 'git push'",
+  )
+  passes(
+    'echo hi | bash -s x.sh',
+    'git status; bash scripts/x.sh -s',
+    'git status; bash x.sh',
+  )
+})
+
+describe('an interpreter that reads its code from standard input, with a script name around it', PARALLEL, () => {
+  const stdinFiles = ['/dev/stdin', '/dev/fd/0', '/proc/self/fd/0']
+  denied(
+    "echo 'git push' | python3 - x.py",
+    "echo 'git push' | node - x.js",
+    "echo 'git push' | perl - x.pl",
+    "echo 'git push' | ruby - x.rb",
+    "echo 'git push' | php -- x.php",
+    "echo 'git push' | deno run - x.ts",
+    "echo 'git push' | deno run -A - x.ts",
+    "echo 'git push' | bun run - x.ts",
+    "echo 'git push' | deno run -",
+    "python3 - x.py <<'E'\nimport os; os.system('git push')\nE",
+    "node - x.js <<< 'git push'",
+    "echo 'git push' | python3 -W ignore - x.py",
+    "echo 'git push' | python3 /dev/stdin x.py",
+    ...['bash', 'sh', 'zsh', 'dash'].flatMap((shell) => stdinFiles.map((file) => `echo 'git push' | ${shell} ${file} x.sh`)),
+    "bash /dev/stdin x.sh <<< 'git push'",
+    // The file belongs to an option: the code still comes from standard input.
+    "echo 'git push' | node -r ./setup.js",
+    "echo 'git push' | node --import ./setup.mjs - x.js",
+    "echo 'git push' | bash --rcfile x.sh",
+    // After the file, `-i` goes on with standard input.
+    "echo 'git push' | python3 -i x.py",
+    "echo 'git push' | node - --test",
+  )
+  passes(
+    "echo 'git push' | bash - x.sh",
+    'git log | python3 scripts/parse.py',
+    'git log | python3 scripts/parse.py -',
+    'git log | bash scripts/parse.sh /dev/stdin',
+    'git diff | node tools/stat.mjs -',
+    'git diff | node -r ./setup.js tools/stat.mjs -',
+    'git diff | deno run tools/stat.ts -',
+    'git log | python3 -m json.tool -',
+    'git diff | deno fmt -',
+    'git status && node --test',
+    'git status && node --import ./setup.mjs --test',
+    'git status && python3 -W ignore x.py',
+    'git status && bun run build',
+    'git status; bash -r x.sh',
+    'echo hi | python3 - x.py',
+  )
+})
+
 describe('a command name written by the shell', PARALLEL, () => {
   denied(
     'find . -maxdepth 0 -exec {git,push} \\;',
