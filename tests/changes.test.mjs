@@ -425,6 +425,35 @@ describe('gate-diff', PARALLEL, () => {
     const result = await node('gate-diff.mjs', [`${repo.dir}.folder/a`], '', repo.dir)
     assert.equal(result.status, 1); assert.equal(readFileSync(repo.path('a'), 'utf8'), 'new a\n')
   })
+  // Git ignores these files or does not know them, so it could not bring them back.
+  const HEADER = 'Two Gates diff 0a1b2c, 2 files'
+  for (const [what, name, text] of [
+    ['an ignored file with secrets', '.env', 'K=1\n'],
+    ['a file outside the repository', '../notes', 'my notes\n'],
+    ['a diff made by another program', 'x.diff', 'diff --git a/a b/a\n'],
+    ['a file that has the line of a diff, but not first', 'x.diff', `mine\n${HEADER}\n`],
+    ['a file whose first line only begins like that of a diff', 'x.diff', `${HEADER} to read again\n`],
+    ['a file that begins with an empty line', 'x.diff', '\n'],
+    ['a binary file', 'x.diff', '\0\u0001'],
+  ]) {
+    it(`refuses to replace ${what}`, async () => {
+      const repo = new Repo({}, join(ROOT, `o${count++}`, 'r')); edit(repo); await give(repo)
+      const file = repo.path(name), record = repo.path('.git/two-gates/diff.json')
+      const state = () => [readFileSync(file, 'utf8'), statSync(file).mtimeMs, readFileSync(record, 'utf8')]
+      repo.write(name, text); utimesSync(file, 1e9, 1e9); repo.write('a', 'later\n')
+      const before = state(), result = await node('gate-diff.mjs', [name], '', repo.dir)
+      assert.deepEqual(state(), before)
+      assert.equal(result.status, 1)
+      assert.ok(result.stderr.startsWith(`gate-diff: ${name} already exists and is not a diff of Two Gates.`), result.stderr)
+    })
+  }
+  for (const [what, text] of [['an empty file', ''], ['an earlier diff, all of it', `${HEADER}\n${'+old\n'.repeat(999)}`], ['an earlier diff of one file', 'Two Gates diff 0a1b2c, 1 file\n']]) {
+    it(`replaces ${what}`, async () => {
+      const repo = new Repo(); edit(repo); await give(repo)
+      repo.write('x.diff', text); await give(repo, 'x.diff')
+      assert.equal(readFileSync(repo.path('x.diff'), 'utf8'), readFileSync(repo.out, 'utf8'))
+    })
+  }
   it('refuses to run without a file', async () => {
     const result = await node('gate-diff.mjs', [], '', new Repo().dir)
     assert.deepEqual([result.status, result.stderr], [1, 'gate-diff: name the output file.\n'])
@@ -435,6 +464,26 @@ describe('gate-diff', PARALLEL, () => {
     edit(repo); repo.stage()
     assert.match((await ask(repo)).text, /DIFFERENT[^]*Never in it \(2\):\n {2}a\n {2}b$/)
   })
+})
+
+// Step 2 of the skill counts the entries of the diff and the changed files. Its
+// own commands run here, in the cases where it says that nothing is missing.
+describe('the count in the skill gate-diff', PARALLEL, () => {
+  const skill = readFileSync(join(SCRIPTS, '../skills/gate-diff/SKILL.md'), 'utf8')
+  const number = (repo, command) => Number(spawnSync('bash', ['-c', skill.match(command)[0].replace('$out', repo.out)], { cwd: repo.dir, env: ENV }).stdout)
+  for (const [what, work, entries, lines] of [
+    ['a file replaced by a link', (r) => { unlinkSync(r.path('a')); symlinkSync('b', r.path('a')) }, 2, 1],
+    ['a file added with `git add` and then deleted', (r) => { r.write('new', 'n'); r.stage(); unlinkSync(r.path('new')) }, 0, 1],
+    ['a change staged and then undone', (r) => { const old = readFileSync(r.path('a')); r.write('a', 'z'); r.stage(); r.write('a', old) }, 0, 1],
+    ['a submodule with changes inside', (r) => { r.git('submodule', 'add', '-q', new Repo().dir, 'mod'); r.save('s'); r.write('mod/a', 'z') }, 0, 1],
+  ]) {
+    it(what, async () => {
+      const repo = new Repo(); work(repo); await give(repo)
+      assert.deepEqual([number(repo, /^ *grep -c .*$/m), number(repo, /^ *git status .*$/m)], [entries, lines])
+      const said = skill.split('\n').find((line) => line.toLowerCase().includes(what))
+      assert.ok(said?.includes(`${entries} entries, ${lines} line`), `the skill does not say it: ${said}`)
+    })
+  }
 })
 
 describe('the guard keeps commands away from the record', PARALLEL, () => {

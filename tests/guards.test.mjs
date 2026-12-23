@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, it } from 'node:test'
@@ -765,6 +765,18 @@ describe('file-guard', PARALLEL, () => {
 describe('sabotage.sh', () => {
   const script = join(PLUGIN, 'scripts/sabotage.sh')
   const sabotage = (...args) => run('bash', [script, ...args], '', { TMPDIR: PROJECT })
+  // A file of its own for each test, with a folder of its own for the copies.
+  let count = 0
+  const setup = (text) => {
+    const name = `s${count++}`, tmp = join(PROJECT, `${name}.tmp`), file = join(PROJECT, name), store = join(tmp, 'two-gates-sabotage')
+    mkdirSync(tmp); writeFileSync(file, text)
+    return {
+      name, file, store,
+      write: (now) => writeFileSync(file, now), read: () => readFileSync(file, 'utf8'),
+      copies: () => readdirSync(store).map((copy) => readFileSync(join(store, copy), 'utf8')),
+      run: (command, path = name, env) => run('bash', [script, command, path], '', { TMPDIR: tmp, ...env }),
+    }
+  }
 
   it('backs up, notices a change and restores byte for byte', async () => {
     const file = join(PROJECT, 'target.txt')
@@ -774,7 +786,55 @@ describe('sabotage.sh', () => {
     assert.equal((await sabotage('compare', 'target.txt')).status, 1)
     assert.equal((await sabotage('restore', 'target.txt')).status, 0)
     assert.equal(readFileSync(file, 'utf8'), 'original\n')
-    assert.equal((await sabotage('compare', 'target.txt')).status, 0)
+  })
+  it('a restore uses the copy up: a second one fails and leaves later work alone', async () => {
+    const s = setup('first\n')
+    await s.run('backup'); assert.equal((await s.run('restore')).status, 0)
+    assert.deepEqual(s.copies(), [])
+    s.write('later work\n')
+    assert.equal((await s.run('restore')).status, 67)
+    assert.equal(s.read(), 'later work\n')
+  })
+  it('a restore that did not work keeps the copy', async () => {
+    const s = setup('good\n'), bin = join(PROJECT, 'bin')
+    await s.run('backup'); s.write('broken\n')
+    mkdirSync(bin); writeFileSync(join(bin, 'cp'), '#!/bin/sh\n'); chmodSync(join(bin, 'cp'), 0o755)
+    const result = await s.run('restore', s.name, { PATH: `${bin}:${process.env.PATH}` })
+    assert.equal(result.status, 1); assert.match(result.stderr, /DIFFERS/)
+    assert.deepEqual(s.copies(), ['good\n'])
+    assert.equal((await s.run('restore')).status, 0); assert.equal(s.read(), 'good\n')
+  })
+  it('a second backup is refused, and says where the first is and when it was made', async () => {
+    const s = setup('good\n')
+    utimesSync(s.file, 1e9, 1e9) // the date is that of the backup, not that of the file
+    const start = Math.floor(Date.now() / 1000) * 1000
+    await s.run('backup'); s.write('broken\n')
+    const { status, stderr } = await s.run('backup')
+    assert.equal(status, 73)
+    assert.deepEqual(s.copies(), ['good\n'])
+    const [, copy, date] = stderr.match(/not restored: (.*), made on (.*?)\. /) ?? []
+    assert.equal(copy && readFileSync(copy, 'utf8'), 'good\n', stderr)
+    assert.ok(Date.parse(date) >= start && Date.parse(date) <= Date.now(), stderr)
+    await s.run('restore'); assert.equal(s.read(), 'good\n')
+  })
+  it('another way to write the same path finds the same copy', async () => {
+    const s = setup('good\n'); symlinkSync(PROJECT, join(PROJECT, 'linked'))
+    await s.run('backup'); s.write('broken\n')
+    for (const path of [`./${s.name}`, `linked/${s.name}`, s.file]) assert.equal((await s.run('backup', path)).status, 73, path)
+    assert.equal((await s.run('restore', `linked/${s.name}`)).status, 0)
+    assert.equal(s.read(), 'good\n'); assert.deepEqual(s.copies(), [])
+  })
+  it('a copy cut short is not a backup', async () => {
+    const s = setup('x'.repeat(100_000))
+    const cut = await run('bash', ['-c', 'ulimit -f 8; bash "$@"', '-', script, 'backup', s.name], '', { TMPDIR: join(PROJECT, `${s.name}.tmp`) })
+    assert.notEqual(cut.status, 0)
+    assert.equal((await s.run('restore')).status, 67); assert.equal(s.read().length, 100_000)
+    assert.equal((await s.run('backup')).status, 0)
+  })
+  it('only the user can read the folder of the copies, also when it was there before', async () => {
+    const s = setup('x\n'), old = setup('x\n')
+    mkdirSync(old.store); chmodSync(old.store, 0o755)
+    for (const { run, store } of [s, old]) { await run('backup'); assert.equal((statSync(store).mode & 0o777).toString(8), '700') }
   })
   it('refuses the files of the gate', async () => {
     assert.equal((await sabotage('backup', '.claude/settings.json')).status, 65)
