@@ -1,0 +1,14 @@
+{
+  "name": "two-gates",
+  "description": "One plugin: a working method for Claude Code with two human gates.",
+  "owner": {
+    "name": "GCG"
+  },
+  "plugins": [
+    {
+      "name": "two-gates",
+      "source": "./plugins/two-gates",
+      "description": "Two human gates for Claude Code: approve the plan, then approve the diff."
+    }
+  ]
+}

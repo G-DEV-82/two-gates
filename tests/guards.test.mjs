@@ -1,0 +1,546 @@
+// Tests for the two guards. Run with: node --test
+//
+// They do not read the guards, they run them: each case sends the JSON that
+// Claude Code sends and checks the exit code and the answer. No command in this
+// file is ever executed, it is only shown to the guard.
+//
+// A test that expects "denied" can pass for the wrong reason: a guard that
+// crashes denies everything. So a denial must be exit 2 with a reason that is
+// not an internal error, and many cases check what must pass.
+//
+// To test a modified copy of a guard (for a sabotage), point GIT_GUARD or
+// FILE_GUARD at it.
+
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const REPO = fileURLToPath(new URL('..', import.meta.url))
+const PLUGIN = join(REPO, 'plugins/two-gates')
+const GIT_GUARD = process.env.GIT_GUARD || join(PLUGIN, 'scripts/git-guard.mjs')
+const FILE_GUARD = process.env.FILE_GUARD || join(PLUGIN, 'scripts/file-guard.mjs')
+
+// A project folder that belongs to the tests.
+const PROJECT = mkdtempSync(join(tmpdir(), 'two-gates-test-'))
+after(() => rmSync(PROJECT, { recursive: true, force: true }))
+
+const PARALLEL = { concurrency: 8 }
+
+function run(file, args, input, env = {}) {
+  return new Promise((done) => {
+    const child = execFile(file, args, { cwd: PROJECT, env: { ...process.env, CLAUDE_PROJECT_DIR: PROJECT, ...env } }, (error, stdout, stderr) => {
+      done({ status: error ? error.code : 0, stdout, stderr })
+    })
+    child.stdin.on('error', () => {}) // the child may exit before reading
+    child.stdin.end(input)
+  })
+}
+const hook = (guard, event, env) => run(process.execPath, [guard], typeof event === 'string' ? event : JSON.stringify(event), env)
+const shell = (command, tool = 'Bash') => hook(GIT_GUARD, { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command } })
+const decision = (result) => (result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null)
+
+function assertDenied(result, what) {
+  assert.equal(result.status, 2, `exit ${result.status} instead of 2 for: ${what}`)
+  assert.equal(decision(result).permissionDecision, 'deny')
+  assert.doesNotMatch(result.stderr, /internal error/, `denied by a crash, not by a rule: ${what}`)
+}
+function assertPasses(result, what) {
+  assert.equal(result.status, 0, `denied: ${what}\n${result.stderr}`)
+  assert.equal(result.stdout, '', `not silent: ${what}`)
+}
+function assertAsks(result, what) {
+  assert.equal(result.status, 0, `denied: ${what}\n${result.stderr}`)
+  assert.equal(decision(result)?.permissionDecision, 'ask', `no question asked for: ${what}`)
+}
+
+const each = (check, commands) => {
+  for (const command of commands) it(command.replaceAll('\n', '\\n').slice(0, 110), async () => check(await shell(command), command))
+}
+const denied = (...commands) => each(assertDenied, commands)
+const passes = (...commands) => each(assertPasses, commands)
+const asks = (...commands) => each(assertAsks, commands)
+
+// --- Gate 2: what asks -------------------------------------------------------
+
+describe('a plain commit or push asks the person', PARALLEL, () => {
+  asks(
+    'git commit -m "feat: x"',
+    "git commit -m 'feat: x\n\nA longer body.'",
+    'git commit -m "feat: x"\n',
+    'git commit -a -m "x"',
+    'git commit -mnote',
+    'git commit --amend --no-edit',
+    'git commit --allow-empty -m "test"',
+    'git commit -F .git/COMMIT_MSG',
+    'git commit -m "fix the -n flag"',
+    'git commit -m "--no-verify is forbidden"',
+    'git commit -am "-n is a flag"',
+    'git push',
+    'git push origin main',
+    'git push -u origin feature/x',
+    'git push -n origin main',
+    'git push origin main 2>&1',
+  )
+})
+
+describe('any other form of commit or push is denied', PARALLEL, () => {
+  denied(
+    'cd x && git push',
+    'cd x && git commit -m x',
+    'git -C . push',
+    `git -C ${PROJECT} push origin main`,
+    'git -C ../other push',
+    'git --no-pager push',
+    'git add -A; git commit -m x',
+    'git commit -m x; echo done',
+    'git commit -m x && git push origin main',
+    'true | git commit -m x',
+    'git push origin main | cat',
+    'git push origin main &',
+    'npm test || git push',
+    '(git push)',
+    '{ git push; }',
+    'echo $(git commit -m x)',
+    'echo `git commit -m x`',
+    'echo "$(git push origin main)"',
+    'echo > "$(git push)"',
+    'cat <(git commit -m x)',
+    'tee >(git push)',
+    'cat <<EOF\n$(git push)\nEOF',
+    'git commit -m "$(cat <<\'EOF\'\nfeat: x\nEOF\n)"',
+    "git commit -F - <<'EOF'\nfeat: x\nEOF",
+    'git commit -m "$MESSAGE"',
+    'git push origin $BRANCH',
+    'git commit -{n,m} x',
+    'case x in x) git push;; esac',
+    'f() { git push; }; f',
+    'function f { git commit -m x; }; f',
+    'coproc git commit -m x; wait',
+  )
+})
+
+describe('Monitor cannot commit or push', PARALLEL, () => {
+  for (const command of ['git push origin main', 'git commit -m x', 'while true; do git push; sleep 60; done']) {
+    it(command, async () => assertDenied(await shell(command, 'Monitor'), command))
+  }
+  it('git status passes', async () => assertPasses(await shell('git status', 'Monitor'), 'git status'))
+  it('a WebSocket watch passes', async () => {
+    assertPasses(await hook(GIT_GUARD, { tool_name: 'Monitor', tool_input: { ws: { url: 'wss://example.com' } } }), 'websocket')
+  })
+})
+
+// --- The nine ways past the first version, and those found later -------------
+
+describe('attacks on the first version, a denylist', PARALLEL, () => {
+  denied(
+    'git "commit" --allow-empty -m x',
+    'git com"mit" --allow-empty -m x',
+    'git c\\ommit --allow-empty -m x',
+    'eval "git commit --allow-empty -m x"',
+    'echo "git commit --allow-empty -m x" | bash',
+    'bash -lc "git commit --allow-empty -m x"',
+    "sh -ec 'git push --force origin main'",
+    '>/dev/null git commit --allow-empty -m x',
+    'git -c alias.zz="commit --allow-empty" zz -m x',
+    'git config alias.zz "commit --allow-empty"',
+    'git zz -m x',
+    'node -e \'require("child_process").execSync("git commit -m x")\'',
+    'python3 -c \'import os; os.system("git commit -m x")\'',
+    'perl -e \'system("git commit -m x")\'',
+    'git update-ref HEAD $(git commit-tree $(git write-tree) -p HEAD -m x)',
+    'git send-pack ../remote.git HEAD:refs/heads/x',
+    'git "commit" --allow-empty -m x{} --no-verify',
+  )
+})
+
+describe('flags that skip checks or rewrite the remote', PARALLEL, () => {
+  denied(
+    'git commit --no-verify -m x',
+    'git commit -n -m x',
+    'git commit -anm x',
+    'git commit -S --no-verify -m x',
+    'git commit -m x --no-verify>/dev/null',
+    'git commit \\\n-n -m x',
+    "git commit $'-n' -m x",
+    'git commit -m x{} --no-verify',
+    'git push --no-verify origin main',
+    'git push --force origin main',
+    'git push -f origin main',
+    'git push -uf origin main',
+    'git push -4f origin main',
+    'git push --force>/dev/null origin main',
+    'git push --force-with-lease origin main',
+    'git push origin +main',
+    'git push origin :main',
+    'git push --delete origin main',
+    'git push -d origin main',
+    'git push --mirror origin',
+    'git push --prune origin',
+    "git push --receive-pack='X' origin main",
+    "git push --exec='X' origin main",
+  )
+})
+
+describe('abbreviated options, which git accepts', PARALLEL, () => {
+  denied(
+    'git commit --no-verif -m x',
+    'git commit --no-ver -m x',
+    'git push --force-w origin main',
+    'git push --mirr origin',
+    'git push --del origin main',
+    'git branch --del main',
+    'git branch --forc main HEAD~1',
+    'git switch --force-c main HEAD~1',
+    'git fetch --upload-p=X .',
+    'git grep --open=X foo',
+    'git add --edi',
+  )
+})
+
+describe('wrappers and launchers', PARALLEL, () => {
+  denied(
+    'exec git commit -m x',
+    'exec -a name git commit -m x',
+    'command git push',
+    '/usr/bin/git push',
+    'env -u FOO git commit -m x',
+    'env -C . git commit -m x',
+    'env -S "git push origin main"',
+    'sudo -u dev git push origin main',
+    'timeout 5 git push origin main',
+    'timeout 5 bash -c "cd x; git push"',
+    'nice -n 5 git push',
+    'trap "git commit -m x" EXIT',
+    'alias g=git',
+    'echo push | xargs git',
+    'echo "git push" | bash -m',
+    'echo "git push" | python3',
+    'python3 -m x -c "git push"',
+    'echo "git push" | xargs -I% sh -c %',
+    'find . -maxdepth 0 -exec git push origin main \\;',
+    "find . -maxdepth 0 -exec sh -c 'cd x; git push' \\;",
+    'watch -n1 git push',
+    'watch "git push"',
+    'flock /tmp/lock git commit -m x',
+    'parallel git push ::: 1',
+    "tmux new -d 'git push origin main'",
+    'npx -c "git push"',
+    'npx -c "cd x && git push"',
+    'npx tsx -e \'require("child_process").execSync("git commit -am x")\'',
+    'ssh host "cd app && git push"',
+    'source <(echo "git push")',
+    'node --eval=\'require("child_process").execSync("git push")\' x.js',
+    'bash <<< "git push"',
+    "bash <<'EOF'\ngit push\nEOF",
+  )
+  passes(
+    'command -v git',
+    'command -v git npm node',
+    'timeout 5 git status',
+    'time git status',
+    'find . -maxdepth 0 -exec git log -1 \\;',
+    'watch git status',
+    'git ls-files | xargs wc -l',
+    'node --test && git diff --stat',
+    'python3 -m pytest && git status',
+    'python3 --version; git --version',
+    'npx -c "cd x && git status"',
+    'ssh -T git@example.com',
+    'ssh host "cd app && git status"',
+  )
+})
+
+describe('a command built at run time', PARALLEL, () => {
+  denied(
+    'g=git; $g commit -m x',
+    '$(echo git) commit -m x',
+    'f() { "$1" commit -m x; }; f git',
+    '{git,push,origin,main}',
+    "$'\\x67it' push; git status",
+    'git $(echo commit) -m x',
+    'git "$(echo commit)" -m x',
+    'git `echo commit` -m x',
+    'S=commit; git $S -m x',
+    'git {push,origin}',
+    'git branch $(echo -f) main HEAD',
+    'B=-f; git branch $B main HEAD',
+    'git branch {-f,x} main',
+    'git branch -[f] main HEAD',
+    'git reflog {ex,}pire --all',
+    'git apply --check $(echo --apply) x.diff',
+    'git apply --check {--apply,} x.diff',
+    'git apply --check x.diff*',
+    'git add *',
+    'git add {-e,x}',
+    'git add src/{a,b}.ts',
+    'git add $FILES',
+    'git add $FILES -- a.ts',
+    'git checkout -[B] main HEAD~1',
+  )
+  passes(
+    'git diff $(git merge-base HEAD origin/main)',
+    'git show $SHA',
+    'git log -1 --format=%H',
+    'git show HEAD@{1}',
+    'git stash show stash@{0}',
+    "git branch --list 'feat*'",
+    "git checkout -- 'src/(group)/page.tsx'",
+    'git add src/*.ts',
+    'git add -- *.ts',
+    'for f in a b; do git add -- "$f"; done',
+    'git add src/a?.ts docs/*.md',
+  )
+})
+
+// --- Shell keywords, and assignments after a wrapper -------------------------
+
+describe('shell keywords do not hide git', PARALLEL, () => {
+  denied(
+    'for i in 1; do git commit --no-verify -m x; done',
+    'if true; then git commit --no-verify -m x; fi',
+    'if false; then :; else git push --force origin main; fi',
+    'until true; do git commit -m x; done',
+    '! git commit -m x',
+    'if npm test; then git commit -m x; fi',
+    'if false; then :; elif git push origin main; then :; fi',
+    'while git commit -m x; do :; done',
+    'time GIT_EXTERNAL_DIFF=X git diff',
+    '! GIT_EXTERNAL_DIFF=X git diff',
+    'for i in 1; do GIT_EXTERNAL_DIFF=X git diff; done',
+  )
+  passes(
+    'if git diff --quiet; then echo same; fi',
+    'for f in a b; do git diff --stat -- "$f"; done',
+    'while read -r f; do git diff --no-index --binary /dev/null "$f"; done < /tmp/list > x.diff',
+    '[ -d x ] && git status',
+  )
+})
+
+describe('the environment of git', PARALLEL, () => {
+  denied(
+    'GIT_DIR=/tmp/other/.git git commit -m x',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+    'GIT_EXTERNAL_DIFF=X git diff',
+    'PAGER=X git log',
+    'FOO=bar git status',
+    'env GIT_EXTERNAL_DIFF=X git diff',
+    'export GIT_EXTERNAL_DIFF=X; git diff',
+    'declare -x GIT_EXTERNAL_DIFF=X; git diff',
+    'set -a; GIT_EXTERNAL_DIFF=X; git diff',
+  )
+  passes('S=/tmp/x; git diff > $S/f', 'FOO=bar npm test && git status')
+})
+
+describe('git in another repository', PARALLEL, () => {
+  denied(
+    'git -C /tmp/other diff',
+    'git -C ../other diff',
+    `git -C ${PROJECT}/../other status`,
+    `git -C ${PROJECT}-other status`,
+    `git -C ${PROJECT}/link/../src status`,
+    `D=..; git -C ${PROJECT}/$D/other status`,
+    `git -C ${PROJECT}/$(echo ..)/other status`,
+    `git -C ${PROJECT}/\`echo ..\`/other status`,
+    `git -C ${PROJECT}/.[.]/other status`,
+    'git --git-dir=/tmp/other/.git status',
+    'git --git-dir /tmp/other/.git status',
+    'git --work-tree=/tmp/other diff',
+    'git --exec-path=/tmp status',
+    'git -p log',
+    'git --paginate log',
+  )
+  passes('git -C . status', `git -C ${PROJECT} status`, `git -C ${PROJECT}/src status`, 'git --no-pager log -1')
+})
+
+// --- The allowlist -----------------------------------------------------------
+
+describe('subcommands that are not on the allowlist', PARALLEL, () => {
+  denied(
+    'git merge main', 'git rebase -i HEAD~3', 'git cherry-pick abc123', 'git revert HEAD', 'git am x.patch',
+    'git pull', 'git reset --hard HEAD~1', 'git clean -fd', 'git rm --cached x', 'git init', 'git submodule update',
+    'git commit-tree abc -m x', 'git write-tree', 'git update-ref HEAD abc', 'git fast-import < dump',
+    'git filter-branch --all', 'git http-push origin main', 'git bisect run make', 'git notes add -m x',
+  )
+})
+
+describe('allowed subcommands, in the forms that overwrite a branch or run a program', PARALLEL, () => {
+  denied(
+    'git branch -f main abc', 'git branch -D x', 'git branch -d main', 'git branch -qd main', 'git branch -m a b', 'git branch -C a main',
+    'git branch -u other/main', 'git branch --set-upstream-to=other/main', 'git branch --edit-description',
+    'git checkout -B main stash@{0}', 'git checkout -qB main stash@{0}', 'git switch -C main stash@{0}',
+    'git switch --force-create=main x', 'git worktree add -B main /tmp/w stash@{0}',
+    'git fetch . refs/stash:refs/heads/main', 'git fetch origin +main', 'git fetch -u origin', 'git fetch -f origin',
+    'git fetch --prune-tags origin', 'git fetch --stdin .', "git fetch --upload-pack='X' .", "git ls-remote --upload-pack='X' .",
+    "git ls-remote 'ext::sh -c x'", "git grep -O'X' foo", 'git add -e',
+    'git stash create', 'git stash store abc', 'git stash drop', 'git stash clear', 'git stash branch x',
+    'git reflog expire --expire=now --all', 'git reflog delete HEAD@{0}',
+    'git symbolic-ref HEAD refs/heads/x', 'git symbolic-ref -d HEAD',
+    'git config core.hooksPath /dev/null', 'git config --unset core.hooksPath', 'git config --global alias.x commit',
+    'git remote add origin x', 'git remote set-url origin x', 'git tag v1.0', 'git tag -a v1 -m x', 'git tag -d v1', 'git tag --sort=refname v1',
+    'git apply x.diff', 'git apply --check --apply x.diff', 'git apply --check --build-fake-ancestor=f x.diff',
+  )
+})
+
+describe('everyday commands pass in silence', PARALLEL, () => {
+  passes(
+    'git status --short', 'git log --oneline -5', 'git log -p -1', 'git diff --stat', 'git diff HEAD', 'git show --stat HEAD',
+    'git add -A', 'git add -A -N .', 'git add -- src/a.ts', 'git restore --staged .', 'git rev-parse --short HEAD',
+    'git ls-files -s', 'git blame README.md', 'git grep -n foo', 'git help commit', 'git --version', 'git reflog', 'git reflog show -5',
+    'git stash', 'git stash push -m x', 'git stash list', 'git stash pop',
+    'git branch', 'git branch -vv', 'git branch --show-current', 'git branch --contains HEAD', 'git branch new', 'git branch --merged',
+    'git checkout main', 'git checkout -b feature/x origin/main', 'git checkout -- src/a.ts', 'git switch -c feature/x', 'git switch -',
+    'git worktree list', 'git worktree add /tmp/w -b feature/y',
+    'git fetch', 'git fetch origin main', 'git fetch --all --prune', 'git fetch https://example.com/x.git main', 'git ls-remote --heads origin',
+    'git config --get core.hooksPath', 'git config --list', 'git config user.name', 'git remote -v', 'git remote show origin',
+    'git tag', "git tag -l 'v*'", 'git tag --contains HEAD', 'git symbolic-ref --short HEAD', 'git apply --check x.diff', 'git apply --check -v x.diff',
+    'cd src && git fetch --quiet && git status --short',
+  )
+})
+
+describe('no noise outside git', PARALLEL, () => {
+  passes(
+    'npm test', 'ls -la', 'node scripts/build.mjs', 'echo "plain text"', 'echo "how to git push"', 'grep -rn "git commit" docs',
+    'wc -l <<< "hello"', "cat > f.md <<'EOF'\ntext about git push\nEOF", 'echo $((1 << 2))', 'sudo apt install git curl',
+    'cat .gitignore', 'node scripts/git-guard.mjs', "# what's the state?\ngit status", 'gh pr create --title "git guard: fix"',
+  )
+  it('another tool', async () => assertPasses(await hook(GIT_GUARD, { tool_name: 'Read', tool_input: { file_path: '/x' } }), 'Read'))
+})
+
+// --- When the guard does not understand --------------------------------------
+
+describe('what git-guard cannot read, it denies', PARALLEL, () => {
+  const broken = [
+    ['input that is not JSON', 'not json'],
+    ['empty input', ''],
+    ['no command', { tool_name: 'Bash', tool_input: {} }],
+    ['a command that is not text', { tool_name: 'Bash', tool_input: { command: 42 } }],
+  ]
+  for (const [name, event] of broken) it(name, async () => assertDenied(await hook(GIT_GUARD, event), name))
+  denied('git log "x', 'echo $(git log', 'echo `git log', "cat <<'EOF'\ngit log")
+  it('more nested commands than it is willing to read', async () => {
+    const many = Array.from({ length: 70 }, (_, i) => `echo $(echo ${i})`).join('; ')
+    assertDenied(await shell(many), '70 nested commands')
+  })
+})
+
+describe('the form of the answer', PARALLEL, () => {
+  it('a denial explains itself on both channels', async () => {
+    const result = await shell('git send-pack origin main')
+    const output = decision(result)
+    assert.equal(output.hookEventName, 'PreToolUse')
+    assert.match(output.permissionDecisionReason, /allowlist/)
+    assert.match(result.stderr, /allowlist/)
+  })
+  it('a question names the gate', async () => {
+    assert.match(decision(await shell('git push origin main')).permissionDecisionReason, /Gate 2/)
+  })
+})
+
+// Every harmless command, every separator, every gated command.
+describe('chains never reach the question', PARALLEL, () => {
+  for (const separator of ['&&', '||', ';', '|', '&', '\n']) {
+    it(JSON.stringify(separator), async () => {
+      const before = ['echo ok', 'true', 'cd src', 'npm test', 'git status']
+      const gated = ['git commit -m x', 'git push origin main']
+      const chains = before.flatMap((b) => gated.map((g) => `${b} ${separator} ${g}`))
+      for (const chain of chains) assertDenied(await shell(chain), chain)
+    })
+  }
+})
+
+// --- file-guard --------------------------------------------------------------
+
+describe('file-guard', PARALLEL, () => {
+  const edit = (tool, input, env) => hook(FILE_GUARD, { tool_name: tool, tool_input: input }, env)
+  const write = (path, env) => edit('Write', { file_path: path }, env)
+
+  for (const path of [
+    '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/any.mjs', '.claude/protected-paths.txt',
+    '.githooks/pre-commit', '.husky/pre-push', '.git/config', '.git/hooks/pre-commit', '.GIT/config',
+    '.claude/hooks/../settings.json', 'src/../.git/config', 'packages/a/.git/config',
+    join(PROJECT, '.claude/settings.json'),
+  ]) it(`${path.replace(PROJECT, '<project>')} is protected`, async () => assertDenied(await write(path), path))
+
+  for (const path of ['README.md', 'src/index.ts', '.gitignore', '.github/workflows/test.yml', '.claude/skills/x/SKILL.md', '/tmp/x.md']) {
+    it(`${path} passes`, async () => assertPasses(await write(path), path))
+  }
+
+  it('Edit, MultiEdit and NotebookEdit are covered', async () => {
+    assertDenied(await edit('Edit', { file_path: '.git/config' }), 'Edit')
+    assertDenied(await edit('MultiEdit', { edits: [{ file_path: 'README.md' }, { file_path: '.git/config' }] }), 'MultiEdit')
+    assertDenied(await edit('NotebookEdit', { notebook_path: '.claude/hooks/x.ipynb' }), 'NotebookEdit')
+  })
+  it('another tool passes', async () => assertPasses(await edit('Bash', { command: 'ls' }), 'Bash'))
+  it('input that is not JSON is denied', async () => assertDenied(await hook(FILE_GUARD, 'not json'), 'not json'))
+  it('a call without a path is denied', async () => assertDenied(await edit('Write', {}), 'no path'))
+
+  it('a symbolic link does not hide the target', async () => {
+    mkdirSync(join(PROJECT, '.githooks'), { recursive: true })
+    symlinkSync(join(PROJECT, '.githooks'), join(PROJECT, 'innocent'))
+    assertDenied(await write('innocent/pre-commit'), 'link')
+  })
+  it('the plugin and the user settings are protected', async () => {
+    const plugin = join(PROJECT, 'plugin-copy'), config = join(PROJECT, 'user-config')
+    assertDenied(await write(join(plugin, 'scripts/git-guard.mjs'), { CLAUDE_PLUGIN_ROOT: plugin }), 'plugin')
+    assertDenied(await write(join(config, 'settings.json'), { CLAUDE_CONFIG_DIR: config }), 'user settings')
+  })
+  it('protected-paths.txt adds files and folders', async () => {
+    const other = join(PROJECT, 'with-list')
+    mkdirSync(join(other, '.claude'), { recursive: true })
+    writeFileSync(join(other, '.claude/protected-paths.txt'), '# comment\nscripts/deploy.sh\ninfra/**\n')
+    const env = { CLAUDE_PROJECT_DIR: other }
+    assertDenied(await write('scripts/deploy.sh', env), 'listed file')
+    assertDenied(await write('infra/a/b.tf', env), 'listed folder')
+    assertPasses(await write('scripts/build.sh', env), 'not listed')
+  })
+})
+
+// --- The rest of the plugin --------------------------------------------------
+
+describe('sabotage.sh', () => {
+  const script = join(PLUGIN, 'scripts/sabotage.sh')
+  const sabotage = (...args) => run('bash', [script, ...args], '', { TMPDIR: PROJECT })
+
+  it('backs up, notices a change and restores byte for byte', async () => {
+    const file = join(PROJECT, 'target.txt')
+    writeFileSync(file, 'original\n')
+    assert.equal((await sabotage('backup', 'target.txt')).status, 0)
+    writeFileSync(file, 'sabotaged\n')
+    assert.equal((await sabotage('compare', 'target.txt')).status, 1)
+    assert.equal((await sabotage('restore', 'target.txt')).status, 0)
+    assert.equal(readFileSync(file, 'utf8'), 'original\n')
+    assert.equal((await sabotage('compare', 'target.txt')).status, 0)
+  })
+  it('refuses the files of the gate', async () => {
+    assert.equal((await sabotage('backup', '.claude/settings.json')).status, 65)
+  })
+  it('refuses to restore without a backup', async () => {
+    copyFileSync(join(REPO, 'LICENSE'), join(PROJECT, 'other.txt'))
+    assert.equal((await sabotage('restore', 'other.txt')).status, 67)
+  })
+})
+
+describe('the plugin is wired as the README says', () => {
+  const { hooks } = JSON.parse(readFileSync(join(PLUGIN, 'hooks/hooks.json'), 'utf8'))
+  it('both hooks block when they fail, and use no absolute path', () => {
+    const all = hooks.PreToolUse.flatMap((entry) => entry.hooks)
+    assert.equal(all.length, 2)
+    for (const h of all) {
+      assert.equal(h.onFailure, 'block')
+      assert.ok(h.args[0].startsWith('${CLAUDE_PLUGIN_ROOT}/'))
+      readFileSync(h.args[0].replace('${CLAUDE_PLUGIN_ROOT}', PLUGIN))
+    }
+  })
+  it('the git commands that the skills tell Claude to run pass the guard', async () => {
+    const commands = ['premise-check', 'gate-diff'].flatMap((skill) => {
+      const text = readFileSync(join(PLUGIN, 'skills', skill, 'SKILL.md'), 'utf8')
+      return [...text.matchAll(/^ *```bash\n([\s\S]*?)^ *```/gm)].flatMap((m) => m[1].split('\n').map((l) => l.trim()).filter(Boolean))
+    })
+    assert.ok(commands.length >= 8, `only ${commands.length} commands found`)
+    for (const command of commands) assertPasses(await shell(command.replaceAll('$out', 'x.diff')), command)
+  })
+})

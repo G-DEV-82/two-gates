@@ -1,0 +1,806 @@
+#!/usr/bin/env node
+// git-guard: the hook behind gate 2. It runs before every Bash and Monitor
+// command (PreToolUse) and answers one of three things:
+//
+//   nothing  the command does not touch git, or it is on the allowlist
+//   ask      it is `git commit ...` or `git push ...`, written plainly and alone
+//   deny     it touches git in any other way
+//
+// WHY IT DENIES BY DEFAULT
+// The first version was a denylist: it knew the bad flags and blocked those. An
+// adversarial review got past it nine times, with real commits and pushes:
+// `git "commit"`, `eval "git commit"`, `echo "git commit" | bash`,
+// `git update-ref HEAD $(git commit-tree ...)`, `git send-pack`, and so on.
+// A denylist covers what somebody thought of. So the logic is inverted: every
+// use of git is denied unless it is recognised as harmless.
+//
+// WHY EXIT 2
+// It is the exit code that always blocks. Exit 1 is a non-blocking error, and
+// the command would run. No error path in this file ends with exit 0.
+//
+// WHAT IT DOES NOT DO
+// It protects against carelessness, not against an adversary with a shell.
+// Whoever controls the text of a command controls the ways to hide it. See
+// "Limits" in the README.
+//
+// No dependencies, no network, no files written.
+
+import { readFileSync } from 'node:fs'
+import { isAbsolute, relative, resolve } from 'node:path'
+
+const PROJECT_ROOT = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd())
+
+// --- Vocabulary --------------------------------------------------------------
+
+// Subcommands that never create a commit, move a branch or write to a remote,
+// whatever their arguments are.
+const READ_ONLY = new Set([
+  'status', 'log', 'diff', 'show', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree',
+  'cat-file', 'check-ignore', 'check-attr', 'blame', 'describe', 'shortlog',
+  'merge-base', 'show-ref', 'for-each-ref', 'name-rev', 'whatchanged', 'var',
+  'diff-tree', 'diff-index', 'diff-files', 'range-diff', 'cherry',
+  'count-objects', 'verify-commit', 'help', 'version',
+  // Changes files in the working tree, never history.
+  'restore',
+])
+
+// Git accepts any unambiguous abbreviation of a long option: `--no-verif` is
+// `--no-verify`, `--del` is `--delete`. So a forbidden option is matched by
+// prefix, and also in the `--option=value` form.
+function isLong(arg, name) {
+  if (!arg.startsWith('--') || arg.length < 3) return false
+  return name.startsWith(arg.split('=')[0])
+}
+const hasLong = (args, names, except = []) =>
+  args.some((a) => !except.includes(a) && names.some((n) => isLong(a, n)))
+// A letter anywhere in a group of short options: `-qB` contains `-B`.
+const hasShort = (args, letters) => args.some((a) => new RegExp(`^-[A-Za-z0-9]*[${letters}]`).test(a))
+const firstWord = (args) => args.find((a) => !a.startsWith('-'))
+const options = (args) => args.filter((a) => a.startsWith('-'))
+
+// Subcommands allowed only in some forms. `ok` reads the arguments, `forms`
+// completes the sentence "is allowed only as ...".
+const CONDITIONAL = {
+  add: {
+    ok: (a) => !hasLong(a, ['--edit']) && !hasShort(a, 'e'),
+    forms: 'anything except `-e`/`--edit`, which starts an editor',
+  },
+  apply: {
+    // Closed form. "--check is present" is not enough: `--check --apply` applies
+    // the patch.
+    ok: (a) => a.includes('--check') && a.every((x) => ['--check', '-v', '--verbose'].includes(x) || !x.startsWith('-')),
+    forms: '`git apply --check <paths>`, which reads and writes nothing',
+  },
+  branch: {
+    // Deleting a branch and creating it again elsewhere is the same as moving
+    // it, so `-d` is denied like `-D`.
+    // Changing the upstream changes where a bare `git push` goes.
+    ok: (a) => !hasLong(a, ['--force', '--move', '--delete', '--set-upstream-to', '--unset-upstream', '--edit-description']) && !hasShort(a, 'fdDmMCu'),
+    forms: 'listing, or creating a new branch. Forcing, renaming, deleting and changing the upstream are denied',
+  },
+  checkout: {
+    ok: (a) => !hasShort(a, 'B'),
+    forms: 'anything except `-B`, which overwrites an existing branch',
+  },
+  config: {
+    ok: (a) => {
+      const read = ['--get', '--get-all', '--get-regexp', '--list', '-l']
+      const extra = ['--show-origin', '--show-scope', '--global', '--local', '--system', '--name-only', '--null', '-z', '--bool', '--int']
+      if (a.length === 1 && /^[A-Za-z].*\./.test(a[0])) return true // `git config user.name` reads
+      return a.some((x) => read.includes(x)) && options(a).every((x) => read.includes(x) || extra.includes(x))
+    },
+    forms: '`--get` and `--list`. Writing can add an alias or switch the git hooks off',
+  },
+  fetch: {
+    // A refspec `src:dst` writes the ref `dst`, which can be a local branch.
+    ok: (a) => !hasLong(a, ['--update-head-ok', '--force', '--prune-tags', '--refmap', '--stdin', '--upload-pack', '--exec'], ['--prune']) &&
+      !hasShort(a, 'ufP') &&
+      !a.some((x) => !x.startsWith('-') && (x.startsWith('+') || (x.includes(':') && !x.includes('://')))),
+    forms: '`fetch [remote] [branch]` with `--all`, `--prune`, `--tags`. Refspecs with `:` or `+` can overwrite a branch, and `--upload-pack` runs a program',
+  },
+  grep: {
+    ok: (a) => !hasLong(a, ['--open-files-in-pager']) && !hasShort(a, 'O'),
+    forms: 'anything except `-O`/`--open-files-in-pager`, which runs a program',
+  },
+  'ls-remote': {
+    ok: (a) => !hasLong(a, ['--upload-pack', '--exec']) && !a.some((x) => x.includes('::')),
+    forms: 'anything except `--upload-pack`/`--exec`, which run a program',
+  },
+  reflog: {
+    ok: (a) => !['expire', 'delete', 'drop'].includes(firstWord(a)),
+    forms: 'reading. `expire` and `delete` destroy the way back to a lost commit',
+  },
+  remote: {
+    ok: (a) => [undefined, 'show', 'get-url'].includes(firstWord(a)),
+    forms: '`-v`, `show`, `get-url`. Adding or changing a remote changes where a push goes',
+  },
+  stash: {
+    ok: (a) => [undefined, 'list', 'show', 'push', 'pop', 'apply'].includes(firstWord(a)),
+    forms: '`list`, `show`, `push`, `pop`, `apply`',
+  },
+  switch: {
+    ok: (a) => !hasLong(a, ['--force-create'], ['--force']) && !hasShort(a, 'C'),
+    forms: 'anything except `-C`/`--force-create`, which overwrite an existing branch',
+  },
+  'symbolic-ref': {
+    ok: (a) => a.filter((x) => !x.startsWith('-')).length <= 1 && !hasLong(a, ['--delete']) && !hasShort(a, 'd'),
+    forms: 'reading. With two arguments it rewrites a ref',
+  },
+  tag: {
+    ok: (a) => options(a).every((x) => /^(-l|--list|-i|-n\d*|--(sort|format|contains|no-contains|merged|no-merged|points-at)(=.*)?)$/.test(x)) &&
+      (a.every((x) => x.startsWith('-')) || a.some((x) => /^(-l|--list|--(contains|no-contains|merged|no-merged|points-at)(=.*)?)$/.test(x))),
+    forms: 'listing (`-l`). `git tag <name>` writes a ref',
+  },
+  worktree: {
+    ok: (a) => firstWord(a) !== 'add' || !hasShort(a, 'B'),
+    forms: 'anything except `add -B`, which overwrites an existing branch',
+  },
+}
+
+// Options before the subcommand. A closed list: `-c` injects configuration (one
+// alias is enough to build a commit), `--git-dir` and `--work-tree` move git to
+// another repository, `-p` starts a pager. `-C <path>` is checked on its own.
+const GLOBAL_ALLOWED = new Set([
+  '--no-pager', '-P', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+  '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--version', '-v', '--help', '-h',
+])
+
+// Commands that run the command written after them. They are skipped to find it.
+const WRAPPERS = new Set([
+  'timeout', 'time', 'nice', 'ionice', 'nohup', 'stdbuf', 'command', 'builtin', 'noglob',
+  'env', 'sudo', 'doas', 'setsid', 'exec', 'coproc',
+])
+const WRAPPER_OPTIONS_WITH_VALUE = {
+  env: ['-u', '-C', '--unset', '--chdir'],
+  sudo: ['-u', '-g', '-C', '-p', '--user', '--group'],
+  timeout: ['-s', '-k', '--signal', '--kill-after'],
+  nice: ['-n', '--adjustment'],
+  ionice: ['-c', '-n', '-p'],
+  stdbuf: ['-i', '-o', '-e'],
+  exec: ['-a'],
+}
+// Shell keywords. The command after `then`, `do` or `!` is a command like any
+// other: `if true; then git commit --no-verify; fi` must not pass.
+const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!'])
+
+// Commands that run text. If the text names git, it is denied, even when it is
+// harmless: a command built at run time cannot be read in advance.
+const EVALUATORS = new Set(['eval', 'source', '.', 'xargs', 'trap', 'alias'])
+const INTERPRETERS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish',
+  'node', 'nodejs', 'deno', 'bun', 'python', 'python2', 'python3', 'perl', 'ruby', 'php',
+])
+const CODE_FLAG = /^-[A-Za-z]*[cep]$|^--(eval|print|command)(=|$)/
+const SCRIPT_FILE = /\.(sh|bash|zsh|mjs|cjs|js|mts|cts|ts|tsx|py|pl|rb|php)$/
+// Ways to start an interpreter that run neither text nor standard input, so that
+// `node --test && git status` passes.
+const RUNS_NO_TEXT = {
+  node: ['--test', '--run'],
+  bun: ['run', 'test', 'install', 'add', 'build'],
+  deno: ['run', 'task', 'test', 'check', 'lint', 'fmt'],
+  python: ['-m'], python3: ['-m'],
+}
+// Commands whose arguments are themselves a command line. The arguments are
+// read again as a new source.
+const LAUNCHERS = new Set(['ssh', 'watch', 'parallel', 'flock', 'su', 'script', 'tmux', 'screen', 'at', 'batch'])
+
+// Commands for which `git` is just a word in the arguments: `grep git README`.
+// With any other command, `git` after the first word is read as a git command:
+// this is what catches `find . -exec git push`.
+const TEXT_ONLY = new Set([
+  'echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'cat', 'head', 'tail', 'less', 'wc', 'sort', 'uniq', 'cut', 'tr',
+  'sed', 'jq', 'diff', 'cmp', 'ls', 'stat', 'file', 'cd', 'pushd', 'mkdir', 'touch', 'cp', 'mv', 'rm', 'ln', 'chmod',
+  'which', 'whereis', 'type', 'man', 'apt', 'apt-get', 'brew', 'dnf', 'yum', 'pacman', 'apk',
+  'gh', 'curl', 'test', '[', '[[', 'for', 'select', 'case', 'export', 'declare', 'local', 'readonly', 'set',
+])
+
+// Environment variables that git obeys and that can make it run a program or
+// look for its configuration elsewhere.
+const GIT_ENVIRONMENT = /^(GIT_[A-Z0-9_]*|PAGER|EDITOR|VISUAL|BROWSER|MANPAGER|LESSOPEN|SSH_ASKPASS)$/
+
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
+const NAMES_GIT = /(^|[^A-Za-z0-9_.-])git([^A-Za-z0-9_-]|$)/i
+const isGit = (word) => /^git(\.exe)?$/i.test(baseName(word))
+const baseName = (word) => word.split('/').pop()
+
+// What an unquoted word can contain without the shell rewriting it. `{--apply,}`
+// becomes `--apply` and `-[f]` can become `-f` before git sees them. The only
+// braces allowed are the ones git uses: `HEAD@{1}`, `stash@{0}`.
+const LITERAL = /^[A-Za-z0-9_./:@^~=+%,#-]*$/
+// A file pattern that starts with a plain character, such as `src/*.ts`, can
+// only become file names, never an option.
+const FILE_PATTERN = /^[A-Za-z0-9_./][A-Za-z0-9_./*?-]*$/
+const shellRewrites = (bare) => !LITERAL.test(bare.replace(/@\{[^{},]*\}/g, (m) => (m.includes('..') ? m : '@')))
+
+// --- Scanner -----------------------------------------------------------------
+
+class Unreadable extends Error {}
+
+// A word remembers how it was written:
+//   text      what the shell passes on, quotes removed
+//   quoted    part of it was quoted or escaped
+//   redirect  it is a redirection, not an argument
+//   expanded  it contains `$(...)`, a backtick or a variable: the real value is
+//             known only at run time
+//   bare      its unquoted part, the only part the shell can rewrite
+const word = (text, quoted = false, redirect = false, expanded = false, bare = '') => ({ text, quoted, redirect, expanded, bare })
+
+function closingQuote(src, from, quote) {
+  const end = src.indexOf(quote, from)
+  if (end === -1) throw new Unreadable(`a ${quote} is never closed`)
+  return end
+}
+
+// Reads up to the parenthesis that closes a `$(`.
+function readBalanced(src, i) {
+  let depth = 1
+  const start = i
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '\\') { i += 2; continue }
+    if (ch === "'") { i = closingQuote(src, i + 1, "'") + 1; continue }
+    if (ch === '"') {
+      let j = i + 1
+      while (j < src.length && src[j] !== '"') j += src[j] === '\\' ? 2 : 1
+      if (j >= src.length) throw new Unreadable('a double quote is never closed')
+      i = j + 1
+      continue
+    }
+    if (ch === '(') depth++
+    if (ch === ')' && --depth === 0) return [src.slice(start, i), i + 1]
+    i++
+  }
+  throw new Unreadable('a `(` is never closed')
+}
+
+// `$'...'` with its escapes decoded: `$'\x67it'` is `git`.
+function readAnsiC(src, i) {
+  const simple = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
+  let out = ''
+  while (i < src.length) {
+    if (src[i] === "'") return [out, i + 1]
+    if (src[i] !== '\\') { out += src[i++]; continue }
+    const rest = src.slice(i + 1)
+    const code = /^x([0-9a-fA-F]{1,2})|^u([0-9a-fA-F]{1,4})|^U([0-9a-fA-F]{1,8})|^([0-7]{1,3})/.exec(rest)
+    if (code) {
+      const n = code[4] ? parseInt(code[4], 8) : parseInt(code[1] ?? code[2] ?? code[3], 16)
+      if (n > 0x10ffff) throw new Unreadable('an escape in a $\'...\' string is out of range')
+      out += String.fromCodePoint(n)
+      i += 1 + code[0].length
+    } else {
+      out += simple[rest[0]] ?? rest[0] ?? ''
+      i += 2
+    }
+  }
+  throw new Unreadable("a $'...' string is never closed")
+}
+
+// Splits a source into commands (separated by `;`, `&`, `|`, newlines and
+// grouping) and collects the text inside `$(...)` and backticks.
+function scan(src) {
+  const commands = []
+  const nested = []
+  let words = []
+  let text = '', open = false, quoted = false, expanded = false, bare = ''
+  let start = 0
+  let waiting = [] // heredocs opened on this line
+  let i = 0
+
+  const endWord = (redirect = false) => {
+    if (!open) return
+    words.push(word(text, quoted, redirect, expanded, bare))
+    text = ''; open = false; quoted = false; expanded = false; bare = ''
+  }
+  const endCommand = (at) => {
+    endWord()
+    if (words.length) commands.push({ words, raw: src.slice(start, at).trim(), heredoc: '' })
+    words = []
+    start = at
+  }
+
+  while (i < src.length) {
+    const ch = src[i]
+
+    if (ch === '\\' && src[i + 1] === '\n') { i += 2; continue }
+    if (ch === '\\') { text += src[i + 1] ?? ''; open = true; quoted = true; i += 2; continue }
+
+    if (ch === '#' && !open) {
+      while (i < src.length && src[i] !== '\n') i++
+      continue
+    }
+
+    if (ch === '$' && src[i + 1] === "'") {
+      const [decoded, next] = readAnsiC(src, i + 2)
+      text += decoded; open = true; quoted = true; i = next
+      continue
+    }
+    if (ch === "'") {
+      const end = closingQuote(src, i + 1, "'")
+      text += src.slice(i + 1, end); open = true; quoted = true; i = end + 1
+      continue
+    }
+    if (ch === '"') {
+      let j = i + 1
+      while (j < src.length && src[j] !== '"') {
+        if (src[j] === '\\') { text += src[j + 1] ?? ''; j += 2; continue }
+        if (src[j] === '$' && src[j + 1] === '(') {
+          const [inside, next] = readBalanced(src, j + 2)
+          nested.push(...substituted(inside)); expanded = true; j = next
+          continue
+        }
+        if (src[j] === '`') {
+          const end = closingQuote(src, j + 1, '`')
+          nested.push(src.slice(j + 1, end)); expanded = true; j = end + 1
+          continue
+        }
+        if (src[j] === '$') expanded = true
+        text += src[j]; j++
+      }
+      if (j >= src.length) throw new Unreadable('a double quote is never closed')
+      open = true; quoted = true; i = j + 1
+      continue
+    }
+
+    if (ch === '$' && src[i + 1] === '(') {
+      const [inside, next] = readBalanced(src, i + 2)
+      nested.push(...substituted(inside)); open = true; expanded = true; i = next
+      continue
+    }
+    if (ch === '`') {
+      const end = closingQuote(src, i + 1, '`')
+      nested.push(src.slice(i + 1, end)); open = true; expanded = true; i = end + 1
+      continue
+    }
+
+    // Heredoc `<<WORD`. A here-string `<<<` is an ordinary redirection.
+    if (ch === '<' && src[i + 1] === '<' && src[i + 2] !== '<') {
+      let j = i + 2
+      if (src[j] === '-') j++
+      while (src[j] === ' ' || src[j] === '\t') j++
+      let delimiter = '', literal = false
+      while (j < src.length && !/[\s;&|<>()]/.test(src[j])) {
+        if (src[j] === "'" || src[j] === '"') {
+          const end = closingQuote(src, j + 1, src[j])
+          delimiter += src.slice(j + 1, end); literal = true; j = end + 1
+        } else if (src[j] === '\\') {
+          delimiter += src[j + 1] ?? ''; literal = true; j += 2
+        } else delimiter += src[j++]
+      }
+      if (!delimiter) throw new Unreadable('a heredoc has no delimiter')
+      endWord()
+      waiting.push({ delimiter, literal })
+      i = j
+      continue
+    }
+
+    // Redirections are cut off from the word before them (`--no-verify>/dev/null`)
+    // and never become the command (`>/dev/null git commit`).
+    if (ch === '>' || ch === '<') {
+      if (open && /^\d+$/.test(text) && !quoted) { text = ''; open = false; bare = '' }
+      else endWord()
+      while (src[i] === '>' || src[i] === '<' || src[i] === '&') i++
+      while (src[i] === ' ' || src[i] === '\t') i++
+      // No target means `<(` or `>(`: a new command follows, and the main loop
+      // reads it.
+      const target = scanTarget(src, i)
+      if (target.text !== null) words.push(word(target.text, false, true))
+      nested.push(...target.nested)
+      i = target.end
+      continue
+    }
+
+    if (ch === '\n') {
+      endCommand(i)
+      i++
+      for (const { delimiter, literal } of waiting) {
+        let body = '', closed = false
+        while (i < src.length) {
+          let end = src.indexOf('\n', i)
+          if (end === -1) end = src.length
+          const line = src.slice(i, end)
+          i = end + 1
+          if (line.trim() === delimiter) { closed = true; break }
+          body += line + '\n'
+        }
+        if (!closed) throw new Unreadable(`the heredoc \`${delimiter}\` is never closed`)
+        // The body belongs to the command that opened it: for an interpreter it
+        // is code. An unquoted delimiter also lets `$(...)` run inside it.
+        const last = commands[commands.length - 1]
+        if (last) last.heredoc += body
+        if (!literal) nested.push(...substitutions(body))
+      }
+      waiting = []
+      start = i
+      continue
+    }
+
+    if (ch === ';' || ch === '&' || ch === '|') {
+      endCommand(i)
+      i += src[i + 1] === ch || (ch === '|' && src[i + 1] === '&') ? 2 : 1
+      start = i
+      continue
+    }
+
+    // Braces group commands only when they stand alone: `-m x{}` is one word.
+    if (ch === '(' || ch === ')' || ((ch === '{' || ch === '}') && !open && /^([\s;&|)]|$)/.test(src[i + 1] ?? ''))) {
+      endCommand(i)
+      i++
+      start = i
+      continue
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') { endWord(); i++; continue }
+
+    if (ch === '$') expanded = true
+    text += ch; bare += ch; open = true; i++
+  }
+
+  if (waiting.length) throw new Unreadable('a heredoc is never closed')
+  endCommand(src.length)
+  return { commands, nested }
+}
+
+// The word after `>` or `<`, with the commands nested in it.
+function scanTarget(src, i) {
+  let text = null
+  const nested = []
+  while (i < src.length && !/[\s;&|<>()]/.test(src[i])) {
+    text ??= ''
+    if (src[i] === "'") {
+      const end = closingQuote(src, i + 1, "'")
+      text += src.slice(i + 1, end); i = end + 1
+    } else if (src[i] === '"') {
+      let j = i + 1
+      while (j < src.length && src[j] !== '"') j += src[j] === '\\' ? 2 : 1
+      if (j >= src.length) throw new Unreadable('a double quote is never closed')
+      nested.push(...substitutions(src.slice(i + 1, j)))
+      text += src.slice(i + 1, j); i = j + 1
+    } else if (src[i] === '$' && src[i + 1] === '(') {
+      const [inside, next] = readBalanced(src, i + 2)
+      nested.push(inside); i = next
+    } else if (src[i] === '`') {
+      const end = closingQuote(src, i + 1, '`')
+      nested.push(src.slice(i + 1, end)); i = end + 1
+    } else if (src[i] === '\\') {
+      text += src[i + 1] ?? ''; i += 2
+    } else text += src[i++]
+  }
+  return { text, nested, end: i }
+}
+
+// What a `$(...)` runs. `$((1 << 2))` is arithmetic, not a command.
+const substituted = (inside) => (/^\(.*\)$/s.test(inside) && !NAMES_GIT.test(inside) ? substitutions(inside) : [inside])
+
+// The commands inside `$(...)` and backticks in a piece of double-quoted text.
+function substitutions(src) {
+  const found = []
+  let i = 0
+  while (i < src.length) {
+    if (src[i] === '\\') { i += 2; continue }
+    if (src[i] === '$' && src[i + 1] === '(') {
+      const [inside, next] = readBalanced(src, i + 2)
+      found.push(inside); i = next
+    } else if (src[i] === '`') {
+      const end = closingQuote(src, i + 1, '`')
+      found.push(src.slice(i + 1, end)); i = end + 1
+    } else i++
+  }
+  return found
+}
+
+// --- Rules -------------------------------------------------------------------
+
+const quote = (s) => `\`${s.length > 120 ? s.slice(0, 117) + '...' : s}\``
+
+// Finds the command a segment runs, then decides. `context` says whether the
+// segment is the whole Bash call, which is what the canonical form requires.
+function judge(command, source, context, result) {
+  const { deny } = result
+  const all = command.words.filter((w) => !w.redirect)
+  const ownText = `${command.raw}\n${command.words.map((w) => w.text).join(' ')}\n${command.heredoc}`
+  const segmentNamesGit = NAMES_GIT.test(ownText)
+  const sourceNamesGit = segmentNamesGit || NAMES_GIT.test(source)
+
+  // Skip assignments, wrappers and keywords.
+  let k = 0
+  let assigned = null
+  let skipped = 0
+  for (;;) {
+    while (k < all.length && ASSIGNMENT.test(all[k].text)) assigned = ASSIGNMENT.exec(all[k++].text)[1]
+    if (k >= all.length) return
+    const name = baseName(all[k].text)
+    if (!WRAPPERS.has(name) && !KEYWORDS.has(name)) break
+    skipped++
+    k++
+    const withValue = WRAPPER_OPTIONS_WITH_VALUE[name] ?? []
+    while (k < all.length && all[k].text.startsWith('-')) {
+      const option = all[k++].text
+      if (name === 'command' && /^-[vV]+$/.test(option)) return // `command -v git` only looks it up
+      if (name === 'env' && (/^-[A-Za-z]*S/.test(option) || isLong(option, '--split-string'))) {
+        if (segmentNamesGit) deny('`env -S` splits a string into a command, so the guard cannot read it. Write the git command directly.')
+        return
+      }
+      if (withValue.includes(option)) k++
+    }
+    if (name === 'timeout') k++ // the duration
+  }
+
+  const rest = all.slice(k)
+  const head = rest[0]
+  const name = baseName(head.text)
+  const args = rest.slice(1)
+
+  if (isGit(head.text)) {
+    judgeGit({ rest, assigned, skipped, raw: command.raw, source, context }, result)
+    return
+  }
+
+  // The command name itself is built at run time: `g=git; $g commit`, or
+  // `{git,push}`, which the shell turns into `git push`.
+  const rewritten = head.expanded || head.text === '' || (shellRewrites(head.bare) && !['[', '[['].includes(head.text))
+  if (rewritten && sourceNamesGit) {
+    deny(`${quote(head.text || '$(...)')} is the command name, but its value is known only at run time, and the text names git. Write \`git ...\` in full.`)
+    return
+  }
+
+  if (EVALUATORS.has(name)) {
+    // `source ./file` runs a file, and `git ls-files | xargs wc -l` only reads.
+    // Anything else is judged on the whole text.
+    const literalFile = (name === 'source' || name === '.') && args.length > 0 && !args[0].expanded
+    const reader = name === 'xargs' && TEXT_ONLY.has(baseName(firstWord(args.map((a) => a.text)) ?? ''))
+    if (literalFile || reader ? segmentNamesGit : sourceNamesGit) {
+      deny(`\`${name}\` runs text that names git. A command built at run time cannot be checked in advance. Write the git command directly.`)
+    }
+    return
+  }
+
+  if (INTERPRETERS.has(name)) {
+    const runsFile = args.some((a) => !a.text.startsWith('-') && SCRIPT_FILE.test(a.text)) ||
+      [...(RUNS_NO_TEXT[name] ?? []), '--version'].includes(args[0]?.text)
+    const runsCode = args.some((a) => CODE_FLAG.test(a.text) || (a.text.startsWith('-') && NAMES_GIT.test(a.text)))
+    if ((runsCode || !runsFile) && sourceNamesGit) {
+      deny(`\`${name}\` runs code given as text or on standard input, and the command names git. Write the git command directly, in a call of its own.`)
+    }
+    return
+  }
+
+  if (LAUNCHERS.has(name)) {
+    if (segmentNamesGit) result.more.push(args.map((a) => a.text).join(' '))
+    return
+  }
+
+  if (TEXT_ONLY.has(name)) return
+
+  // Any other command may run the command written after it, as `find -exec` and
+  // `docker exec` do. If the segment names git, look for that command and judge
+  // it, together with any quoted argument that starts with `git `.
+  if (!segmentNamesGit) return
+  const at = args.findIndex((a) => /^(.*\/bin\/)?git(\.exe)?$/i.test(a.text) || INTERPRETERS.has(baseName(a.text)) ||
+    LAUNCHERS.has(a.text) || ['eval', 'xargs', 'env'].includes(a.text))
+  if (at !== -1 && at < args.length - 1) {
+    judge({ ...command, words: args.slice(at) }, source, { ...context, root: false }, result)
+  }
+  args.forEach((a, i) => {
+    if (/^\s*git\s+\S/i.test(a.text)) result.more.push(a.text)
+    // `npx -c "cd x && git push"` runs shell text, `npx tsx -e "..."` runs code.
+    else if (i > 0 && CODE_FLAG.test(args[i - 1].text) && /\s/.test(a.text) && NAMES_GIT.test(a.text)) {
+      if (args[i - 1].text.endsWith('c')) result.more.push(a.text)
+      else deny(`\`${name}\` runs code given as text, and the code names git. Write the git command directly, in a call of its own.`)
+    }
+  })
+}
+
+function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {
+  const { deny } = result
+  const args = rest.slice(1)
+
+  if (assigned) {
+    deny(`\`${assigned}=...\` in front of git changes its environment. A variable can make git run a program or read another configuration. Run the git command without it.`)
+    return
+  }
+
+  // Options before the subcommand.
+  let i = 0
+  for (; i < args.length && args[i].text.startsWith('-'); i++) {
+    const option = args[i]
+    if (option.text === '-C') {
+      const path = args[++i]
+      if (!path || !insideProject(path)) {
+        deny(`\`git -C ${path?.text ?? ''}\` works in another repository, with its own configuration and hooks. Only \`.\` and literal paths inside this project are allowed.`)
+        return
+      }
+    } else if (!GLOBAL_ALLOWED.has(option.text)) {
+      deny(`${quote(option.text)} before the subcommand is not allowed. Options such as \`-c\`, \`--git-dir\` or \`-p\` can inject configuration, move git to another repository or start a program.`)
+      return
+    }
+  }
+  const hasGlobals = i > 0
+  const sub = args[i]
+  if (!sub) return // `git`, `git --version`
+  if (sub.expanded || sub.text === '' || shellRewrites(sub.bare)) {
+    deny(`The git subcommand in ${quote(raw)} is built at run time, so the guard cannot tell whether it is \`commit\`. Write it in full.`)
+    return
+  }
+  const name = sub.text
+  const tail = args.slice(i + 1)
+  const values = tail.map((w) => w.text)
+  const runtime = tail.find((w) => w.expanded || shellRewrites(w.bare))
+
+  if (name === 'commit' || name === 'push') {
+    if (context.tool !== 'Bash') {
+      deny(`\`git ${name}\` cannot run from ${context.tool}. Run it as one Bash call, so that you are asked about it.`)
+      return
+    }
+    // Canonical means that the whole call is this one command, as plain text:
+    // what the person approves is exactly what runs.
+    const alone = context.root && context.commands === 1 && context.nested === 0 && raw === source.trim()
+    const plain = rest[0].text === 'git' && !rest[0].quoted && !sub.quoted && !hasGlobals && skipped === 0
+    if (!alone || !plain || !new RegExp(`^git[ \\t]+${name}(\\s|$)`).test(raw)) {
+      deny(`${quote(raw)} is not in the plain form. Run \`git ${name} ...\` as one Bash call of its own: no \`&&\`, \`;\`, \`|\`, \`$(...)\`, heredoc or wrapper, and nothing between \`git\` and \`${name}\`.${name === 'commit' ? ' For a long message, repeat `-m` or put line breaks inside single quotes.' : ''}`)
+      return
+    }
+    if (runtime) {
+      deny(`${quote(runtime.text || '$(...)')} in \`git ${name}\` is rewritten by the shell, so the prompt would not show what really runs. Write the value in full, or put it in single quotes.`)
+      return
+    }
+    const problem = name === 'commit' ? commitProblem(values) : pushProblem(values)
+    if (problem) deny(problem)
+    else result.gate = name
+    return
+  }
+
+  if (READ_ONLY.has(name)) return
+
+  if (Object.hasOwn(CONDITIONAL, name)) {
+    // For the two that take files, what follows `--` can only be a file name.
+    const takesFiles = name === 'add' || name === 'checkout'
+    const end = values.indexOf('--')
+    const beforeFiles = end === -1 ? tail : tail.slice(0, end)
+    if (runtime && !(takesFiles && beforeFiles.every((w) => !w.expanded && (!shellRewrites(w.bare) || FILE_PATTERN.test(w.bare))))) {
+      deny(`\`git ${name}\` is allowed only in some forms, and ${quote(runtime.text || '$(...)')} is rewritten by the shell before git sees it. Write it in full${takesFiles ? ', or put `--` before the file names' : ', or put it in single quotes if it is literal'}.`)
+      return
+    }
+    if (!CONDITIONAL[name].ok(values)) {
+      deny(`${quote(['git', name, ...values].join(' '))} is not allowed. \`git ${name}\` is allowed only as: ${CONDITIONAL[name].forms}. If it is really needed, the person runs it in their own terminal.`)
+    }
+    return
+  }
+
+  deny(`\`git ${name}\` is not on the allowlist. Allowed: reading (status, log, diff, show, ...), staging, new branches, and \`git commit\` or \`git push\` alone in one call, which ask for approval. If \`git ${name}\` is really needed, the person runs it in their own terminal.`)
+}
+
+function insideProject(path) {
+  if (path.expanded || shellRewrites(path.bare) || path.text.split(/[\\/]/).includes('..')) return false
+  if (path.text === '.') return true
+  if (!isAbsolute(path.text)) return false
+  const inside = relative(PROJECT_ROOT, path.text)
+  return inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))
+}
+
+const COMMIT_LONG_WITH_VALUE = new Set([
+  '--message', '--file', '--template', '--reuse-message', '--reedit-message', '--author', '--date',
+  '--cleanup', '--fixup', '--squash', '--trailer', '--pathspec-from-file',
+])
+
+function commitProblem(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--') return null
+    if (COMMIT_LONG_WITH_VALUE.has(a)) { i++; continue }
+    let skips = isLong(a, '--no-verify')
+    if (/^-[A-Za-z]/.test(a)) {
+      // A group of short options, up to the first one that takes a value:
+      // `-anm` contains `-n`, `-mnote` does not.
+      for (let j = 1; j < a.length; j++) {
+        if (a[j] === 'n') { skips = true; break }
+        if ('mFtCc'.includes(a[j])) { if (j === a.length - 1) i++; break }
+        if ('Su'.includes(a[j])) break
+      }
+    }
+    if (skips) return `${quote(a)} on \`git commit\` skips the repository's own pre-commit checks. Fix the cause instead.`
+  }
+  return null
+}
+
+function pushProblem(args) {
+  for (const a of args) {
+    if (hasLong([a], ['--no-verify'])) return `${quote(a)} on \`git push\` skips the repository's own pre-push checks. Fix the cause instead.`
+    if (hasLong([a], ['--receive-pack', '--exec'])) return `${quote(a)} on \`git push\` makes git run a program on the remote.`
+    if (hasLong([a], ['--force', '--force-with-lease', '--force-if-includes', '--mirror', '--delete', '--prune']) || /^-[A-Za-np-z0-9]*[fd]/.test(a)) {
+      return `${quote(a)} on \`git push\` can rewrite or delete history on the remote.`
+    }
+    if (/^[+:]./.test(a)) return `The refspec ${quote(a)} rewrites or deletes a branch on the remote.`
+  }
+  return null
+}
+
+// `export GIT_X=...; git diff` passes the variable to git from another command
+// of the same call. A plain `S=/tmp/x; git diff > $S/f` does not.
+function exportedToGit(commands, source) {
+  if (!NAMES_GIT.test(source)) return null
+  let exportAll = false
+  for (const c of commands) {
+    const words = c.words.filter((w) => !w.redirect).map((w) => w.text)
+    const name = baseName(words[0] ?? '')
+    if (name === 'set' && words.some((w, i) => /^-[a-z]*a/.test(w) || (w === '-o' && words[i + 1] === 'allexport'))) exportAll = true
+    const exports = ['export', 'declare', 'typeset', 'readonly'].includes(name) || (exportAll && words.every((w) => ASSIGNMENT.test(w)))
+    if (!exports) continue
+    for (const w of words) {
+      const variable = ASSIGNMENT.exec(w)?.[1]
+      if (variable && GIT_ENVIRONMENT.test(variable)) return variable
+    }
+  }
+  return null
+}
+
+const MAX_SOURCES = 64
+
+function analyse(call, tool) {
+  const reasons = []
+  const result = { gate: null, more: [], deny: (reason) => reasons.push(reason) }
+  const queue = [call]
+  const seen = new Set()
+  while (queue.length) {
+    const source = queue.shift()
+    if (seen.has(source)) continue
+    if (seen.size >= MAX_SOURCES) {
+      reasons.push(`The command nests more than ${MAX_SOURCES} commands. What the guard does not read it does not approve. Split it into separate calls.`)
+      break
+    }
+    seen.add(source)
+    const { commands, nested } = scan(source)
+    const variable = exportedToGit(commands, source)
+    if (variable) reasons.push(`\`${variable}\` is exported in a command that names git. Git would read it and could run a program or use another configuration.`)
+    const context = { tool, root: source === call, commands: commands.length, nested: nested.length }
+    for (const c of commands) judge(c, source, context, result)
+    queue.push(...nested, ...result.more.splice(0))
+  }
+  return { reasons, gate: result.gate }
+}
+
+// --- Input and output --------------------------------------------------------
+
+function answer(decision, reason) {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason },
+  }))
+}
+
+function deny(reason) {
+  answer('deny', reason)
+  process.stderr.write(reason + '\n')
+  process.exit(2)
+}
+
+function main() {
+  let event
+  try {
+    event = JSON.parse(readFileSync(0, 'utf8'))
+  } catch {
+    deny('git-guard: the hook input is not readable JSON. A guard that cannot see denies.')
+  }
+  const tool = event?.tool_name
+  if (tool !== 'Bash' && tool !== 'Monitor') process.exit(0)
+  const command = event.tool_input?.command
+  // A Monitor call can watch a WebSocket instead of running a command.
+  if (tool === 'Monitor' && command === undefined) process.exit(0)
+  if (typeof command !== 'string') deny('git-guard: the command is missing or is not text.')
+
+  let verdict
+  try {
+    verdict = analyse(command, tool)
+  } catch (error) {
+    if (error instanceof Unreadable) deny(`git-guard: the command cannot be read (${error.message}). A guard that does not understand denies. Write it in a simpler form.`)
+    deny(`git-guard: internal error (${error?.message ?? error}). Denied by design.`)
+  }
+
+  if (verdict.reasons.length) deny('Gate 2 (git-guard): ' + [...new Set(verdict.reasons)].join('\n'))
+  if (verdict.gate) {
+    answer('ask', verdict.gate === 'commit'
+      ? 'Gate 2: this creates a commit. Approve only if you have read the diff.'
+      : 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+  }
+  process.exit(0)
+}
+
+main()

@@ -1,0 +1,15 @@
+# Files of a run: they stay out of the repository
+/PLAN_*.md
+/REPORT_*.md
+/*.diff
+
+# Local settings and secrets
+.claude/settings.local.json
+CLAUDE.local.md
+.env*
+
+# Eval output
+**/evals/results/
+
+node_modules/
+.DS_Store

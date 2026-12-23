@@ -1,0 +1,10 @@
+{
+  "disableSkillShellExecution": true,
+  "permissions": {
+    "defaultMode": "plan",
+    "ask": [
+      "Bash(git commit *)",
+      "Bash(git push *)"
+    ]
+  }
+}

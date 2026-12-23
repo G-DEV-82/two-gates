@@ -1,0 +1,15 @@
+{
+  "name": "two-gates",
+  "version": "0.1.0",
+  "description": "A working method for Claude Code with two human gates: one on the plan, one on the diff. Skills, a review subagent, and hooks that ask before every commit and push.",
+  "author": {
+    "name": "GCG",
+    "url": "https://github.com/G-DEV-82"
+  },
+  "repository": "https://github.com/G-DEV-82/two-gates",
+  "license": "MIT",
+  "keywords": ["code-review", "git", "hooks", "human-in-the-loop"],
+  "engines": {
+    "claude-code": ">=2.1.295"
+  }
+}
