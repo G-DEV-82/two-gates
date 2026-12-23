@@ -51,12 +51,20 @@ function isLong(arg, name) {
   if (!arg.startsWith('--') || arg.length < 3) return false
   return name.startsWith(arg.split('=')[0])
 }
+const OUTPUT_IN_TEXT = /--ou(t(p(ut?)?)?)?(?![A-Za-z-])/
 const hasLong = (args, names, except = []) =>
   args.some((a) => !except.includes(a) && names.some((n) => isLong(a, n)))
 // A letter anywhere in a group of short options: `-qB` contains `-B`.
 const hasShort = (args, letters) => args.some((a) => new RegExp(`^-[A-Za-z0-9]*[${letters}]`).test(a))
 const firstWord = (args) => args.find((a) => !a.startsWith('-'))
 const options = (args) => args.filter((a) => a.startsWith('-'))
+
+// A remote can be written as `<transport>::<address>`, and git then runs the
+// program `git-remote-<transport>`: `ext::` runs any command. So an address is
+// allowed only with a transport from this list, or without one.
+const KNOWN_URL = /^(https?|ssh|git|file):\/\//i
+const runsTransport = (arg) => /^[^/\s]+::/.test(arg) || (/^[a-z0-9+.-]+:\/\//i.test(arg) && !KNOWN_URL.test(arg))
+const TALKS_TO_REMOTE = new Set(['fetch', 'ls-remote', 'remote', 'push'])
 
 // Subcommands allowed only in some forms. `ok` reads the arguments, `forms`
 // completes the sentence "is allowed only as ...".
@@ -95,7 +103,7 @@ const CONDITIONAL = {
     // A refspec `src:dst` writes the ref `dst`, which can be a local branch.
     ok: (a) => !hasLong(a, ['--update-head-ok', '--force', '--prune-tags', '--refmap', '--stdin', '--upload-pack', '--exec'], ['--prune']) &&
       !hasShort(a, 'ufP') &&
-      !a.some((x) => !x.startsWith('-') && (x.startsWith('+') || (x.includes(':') && !x.includes('://')))),
+      !a.some((x) => !x.startsWith('-') && (x.startsWith('+') || (x.includes(':') && !KNOWN_URL.test(x)))),
     forms: '`fetch [remote] [branch]` with `--all`, `--prune`, `--tags`. Refspecs with `:` or `+` can overwrite a branch, and `--upload-pack` runs a program',
   },
   grep: {
@@ -103,7 +111,7 @@ const CONDITIONAL = {
     forms: 'anything except `-O`/`--open-files-in-pager`, which runs a program',
   },
   'ls-remote': {
-    ok: (a) => !hasLong(a, ['--upload-pack', '--exec']) && !a.some((x) => x.includes('::')),
+    ok: (a) => !hasLong(a, ['--upload-pack', '--exec']),
     forms: 'anything except `--upload-pack`/`--exec`, which run a program',
   },
   reflog: {
@@ -162,6 +170,8 @@ const WRAPPER_OPTIONS_WITH_VALUE = {
 // Shell keywords. The command after `then`, `do` or `!` is a command like any
 // other: `if true; then git commit --no-verify; fi` must not pass.
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!'])
+const LOOPS = new Set(['if', 'while', 'until', 'for', 'case', 'select'])
+const LOOP_ENDS = new Set(['done', 'fi', 'esac'])
 
 // Commands that run text. If the text names git, it is denied, even when it is
 // harmless: a command built at run time cannot be read in advance.
@@ -180,9 +190,17 @@ const RUNS_NO_TEXT = {
   deno: ['run', 'task', 'test', 'check', 'lint', 'fmt'],
   python: ['-m'], python3: ['-m'],
 }
+// The language of awk has its own ways to run a command: `system(...)`, and a
+// pipe to or from a string or after `print`.
+const AWK = new Set(['awk', 'gawk', 'mawk', 'nawk'])
+const AWK_RUNS_COMMAND = /\bsystem\s*\(|\|&?\s*"|"\s*\||\bprintf?\b[^\n;}]*\|/
+// A `|` inside a string is only text. Strings are emptied before the search,
+// unless a regular expression or a comment could hide a quote.
+const awkRunsCommand = (code) => AWK_RUNS_COMMAND.test(/[/#]/.test(code) ? code : code.replace(/"(\\.|[^"\\])*"/g, '""'))
 // Commands whose arguments are themselves a command line. The arguments are
-// read again as a new source.
-const LAUNCHERS = new Set(['ssh', 'watch', 'parallel', 'flock', 'su', 'script', 'tmux', 'screen', 'at', 'batch'])
+// read again as a new source. Without them, most of these read the command from
+// standard input.
+const LAUNCHERS = new Set(['crontab', 'ssh', 'watch', 'parallel', 'flock', 'su', 'script', 'tmux', 'screen', 'at', 'batch'])
 
 // Commands for which `git` is just a word in the arguments: `grep git README`.
 // With any other command, `git` after the first word is read as a git command:
@@ -199,9 +217,17 @@ const TEXT_ONLY = new Set([
 const GIT_ENVIRONMENT = /^(GIT_[A-Z0-9_]*|PAGER|EDITOR|VISUAL|BROWSER|MANPAGER|LESSOPEN|SSH_ASKPASS)$/
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
-const NAMES_GIT = /(^|[^A-Za-z0-9_.-])git([^A-Za-z0-9_-]|$)/i
-const isGit = (word) => /^git(\.exe)?$/i.test(baseName(word))
+// The word `git` in a text: alone, as a default value (`${x:-git}`), or as one
+// of its programs with a dash (`git-push`, but not the file `git-guard.mjs`).
+const NAMES_GIT = /(^|[^A-Za-z0-9_.-]|\$\{\w+:?-)git([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9_.-])git-[a-z][a-z-]*(?![A-Za-z0-9_./-])/i
 const baseName = (word) => word.split('/').pop()
+const isGit = (word) => /^git(\.exe)?$/i.test(baseName(word))
+// `git-push` and `/usr/lib/git-core/git-push` are `git push`.
+const dashed = (word) => /^git-([a-z][a-z-]*?)(\.exe)?$/i.exec(baseName(word))?.[1].toLowerCase()
+// Further along in a command, `git-something` is usually a package or a script
+// (`npm install git-cz`). There, only the programs that create commits, move
+// refs or write to a remote count.
+const DASHED_WRITERS = /^(commit|push|commit-tree|update-ref|send-pack|http-push|merge|rebase|cherry-pick|revert|am|fast-import|filter-branch|remote-\w+)$/
 
 // What an unquoted word can contain without the shell rewriting it. `{--apply,}`
 // becomes `--apply` and `-[f]` can become `-f` before git sees them. The only
@@ -210,6 +236,8 @@ const LITERAL = /^[A-Za-z0-9_./:@^~=+%,#-]*$/
 // A file pattern that starts with a plain character, such as `src/*.ts`, can
 // only become file names, never an option.
 const FILE_PATTERN = /^[A-Za-z0-9_./][A-Za-z0-9_./*?-]*$/
+// A word that the shell can turn into the command `git`: `{git,push}`, `${x:-git}`.
+const becomesGit = (w) => (w.expanded || shellRewrites(w.bare)) && /([{,]|\$\{\w+:?[-=+])(\S*\/)?git(\.exe)?([},]|$)/i.test(w.text)
 const shellRewrites = (bare) => !LITERAL.test(bare.replace(/@\{[^{},]*\}/g, (m) => (m.includes('..') ? m : '@')))
 
 // --- Scanner -----------------------------------------------------------------
@@ -285,6 +313,14 @@ function scan(src) {
   let start = 0
   let waiting = [] // heredocs opened on this line
   let i = 0
+  // Whether a command receives text from a pipe or from `<(...)`. A pipe feeds
+  // one command, or everything inside a group or a loop.
+  let piped = false, fed = false, wholeLoop = false, groupEnded = false, depth = 0, pipeDepth = 0
+  const startPipe = () => {
+    if (!wholeLoop && !(piped && depth > pipeDepth)) pipeDepth = depth
+    piped = true
+    groupEnded = false
+  }
 
   const endWord = (redirect = false) => {
     if (!open) return
@@ -293,9 +329,20 @@ function scan(src) {
   }
   const endCommand = (at) => {
     endWord()
-    if (words.length) commands.push({ words, raw: src.slice(start, at).trim(), heredoc: '' })
+    if (words.length) {
+      commands.push({ words, raw: src.slice(start, at).trim(), heredoc: '', input: '', fed: piped || fed })
+      if (piped && LOOPS.has(words[0].text)) wholeLoop = true
+    }
     words = []
     start = at
+    fed = false
+  }
+  // `;`, `&&`, `||`, `&` and a new line end what a pipe feeds.
+  const endPipeline = (at) => {
+    const before = commands.length
+    endCommand(at)
+    if ((commands.length > before || groupEnded) && !wholeLoop && depth <= pipeDepth) piped = false
+    groupEnded = false
   }
 
   while (i < src.length) {
@@ -378,19 +425,23 @@ function scan(src) {
     if (ch === '>' || ch === '<') {
       if (open && /^\d+$/.test(text) && !quoted) { text = ''; open = false; bare = '' }
       else endWord()
+      const from = i
       while (src[i] === '>' || src[i] === '<' || src[i] === '&') i++
+      const operator = src.slice(from, i)
       while (src[i] === ' ' || src[i] === '\t') i++
       // No target means `<(` or `>(`: a new command follows, and the main loop
       // reads it.
       const target = scanTarget(src, i)
-      if (target.text !== null) words.push(word(target.text, false, true))
+      if (target.text !== null) words.push(word(target.text, false, operator))
+      else if (ch === '<') fed = true
+      else startPipe()
       nested.push(...target.nested)
       i = target.end
       continue
     }
 
     if (ch === '\n') {
-      endCommand(i)
+      endPipeline(i)
       i++
       for (const { delimiter, literal } of waiting) {
         let body = '', closed = false
@@ -415,7 +466,10 @@ function scan(src) {
     }
 
     if (ch === ';' || ch === '&' || ch === '|') {
-      endCommand(i)
+      if (ch === '|' && src[i + 1] !== '|') {
+        endCommand(i)
+        startPipe()
+      } else endPipeline(i)
       i += src[i + 1] === ch || (ch === '|' && src[i + 1] === '&') ? 2 : 1
       start = i
       continue
@@ -423,7 +477,12 @@ function scan(src) {
 
     // Braces group commands only when they stand alone: `-m x{}` is one word.
     if (ch === '(' || ch === ')' || ((ch === '{' || ch === '}') && !open && /^([\s;&|)]|$)/.test(src[i + 1] ?? ''))) {
+      const feeds = fed
       endCommand(i)
+      depth += ch === '(' || ch === '{' ? 1 : -1
+      groupEnded = ch === ')' || ch === '}'
+      // In `ssh host < <(echo x)` the text goes to the command before.
+      if (feeds && commands.length) commands[commands.length - 1].fed = true
       i++
       start = i
       continue
@@ -437,6 +496,13 @@ function scan(src) {
 
   if (waiting.length) throw new Unreadable('a heredoc is never closed')
   endCommand(src.length)
+  // `while ...; done <<< x` and `{ ...; } <<< x` give the text to every command
+  // inside. Which ones are inside is not worked out: all those before get it.
+  commands.forEach((c, at) => {
+    c.input = `${c.words.filter((w) => w.redirect === '<<<').map((w) => w.text).join(' ')}\n${c.heredoc}`
+    const closes = c.words[0].redirect || LOOP_ENDS.has(c.words[0].text)
+    if (closes && (c.fed || c.input.trim())) for (const before of commands.slice(0, at)) before.fed = true
+  })
   return { commands, nested }
 }
 
@@ -500,6 +566,8 @@ function judge(command, source, context, result) {
   const ownText = `${command.raw}\n${command.words.map((w) => w.text).join(' ')}\n${command.heredoc}`
   const segmentNamesGit = NAMES_GIT.test(ownText)
   const sourceNamesGit = segmentNamesGit || NAMES_GIT.test(source)
+  // Text that names git reaches this command on standard input.
+  const inputNamesGit = NAMES_GIT.test(command.input) || (command.fed && sourceNamesGit)
 
   // Skip assignments, wrappers and keywords.
   let k = 0
@@ -534,11 +602,16 @@ function judge(command, source, context, result) {
     judgeGit({ rest, assigned, skipped, raw: command.raw, source, context }, result)
     return
   }
+  const program = dashed(head.text)
+  if (program) {
+    judgeGit({ rest: [word('git'), word(program), ...args], assigned, skipped: skipped + 1, raw: command.raw, source, context }, result)
+    return
+  }
 
   // The command name itself is built at run time: `g=git; $g commit`, or
   // `{git,push}`, which the shell turns into `git push`.
-  const rewritten = head.expanded || head.text === '' || (shellRewrites(head.bare) && !['[', '[['].includes(head.text))
-  if (rewritten && sourceNamesGit) {
+  const rewritten = head.expanded || head.text === '' || (shellRewrites(head.bare) && !['[', '[[', '{}'].includes(head.text))
+  if (rewritten && (sourceNamesGit || /(^|\/)git-/i.test(head.text))) {
     deny(`${quote(head.text || '$(...)')} is the command name, but its value is known only at run time, and the text names git. Write \`git ...\` in full.`)
     return
   }
@@ -564,22 +637,50 @@ function judge(command, source, context, result) {
     return
   }
 
+  if (AWK.has(name)) {
+    if (sourceNamesGit && args.some((a) => awkRunsCommand(a.text))) {
+      deny(`This \`${name}\` program runs a command, and the text names git. Write the git command directly, in a call of its own.`)
+    }
+    return
+  }
+
   if (LAUNCHERS.has(name)) {
+    if (inputNamesGit) {
+      deny(`\`${name}\` can run what it reads on standard input, and that text names git. Write the git command directly, in a call of its own.`)
+      return
+    }
     if (segmentNamesGit) result.more.push(args.map((a) => a.text).join(' '))
     return
   }
 
   if (TEXT_ONLY.has(name)) return
 
-  // Any other command may run the command written after it, as `find -exec` and
-  // `docker exec` do. If the segment names git, look for that command and judge
-  // it, together with any quoted argument that starts with `git `.
-  if (!segmentNamesGit) return
-  const at = args.findIndex((a) => /^(.*\/bin\/)?git(\.exe)?$/i.test(a.text) || INTERPRETERS.has(baseName(a.text)) ||
-    LAUNCHERS.has(a.text) || ['eval', 'xargs', 'env'].includes(a.text))
-  if (at !== -1 && at < args.length - 1) {
-    judge({ ...command, words: args.slice(at) }, source, { ...context, root: false }, result)
+  // Any other command may run the command written after it. `find` says where it
+  // starts, so that command is judged like any other.
+  const inner = (words) => judge({ ...command, words }, source, { ...context, root: false }, result)
+  const starts = args.flatMap((a, i) => (/^-(exec|execdir|ok|okdir)$/.test(a.text) ? [i + 1] : []))
+  if (starts.length) {
+    for (const from of starts) {
+      const length = args.slice(from).findIndex((a) => a.text === ';' || a.text === '+')
+      inner(args.slice(from, length === -1 ? undefined : from + length))
+    }
+    return
   }
+
+  // `docker exec` and the like do not say. If the segment names git, or receives
+  // text that does, look for the command and judge it, together with any quoted
+  // argument that starts with `git `.
+  if (!segmentNamesGit && !inputNamesGit) return
+  const built = args.find(becomesGit)
+  if (built) {
+    deny(`The shell turns ${quote(built.text)} into a git command before it runs. Write \`git ...\` in full.`)
+    return
+  }
+  const runsInput = (a) => inputNamesGit && (INTERPRETERS.has(baseName(a.text)) || LAUNCHERS.has(a.text))
+  const isWriter = (a) => DASHED_WRITERS.test(dashed(a.text) ?? '')
+  const at = args.findIndex((a) => /^(.*\/bin\/)?git(\.exe)?$/i.test(a.text) || isWriter(a) ||
+    INTERPRETERS.has(baseName(a.text)) || AWK.has(baseName(a.text)) || LAUNCHERS.has(a.text) || ['eval', 'xargs', 'env'].includes(a.text))
+  if (at !== -1 && (at < args.length - 1 || isWriter(args[at]) || runsInput(args[at]))) inner(args.slice(at))
   args.forEach((a, i) => {
     if (/^\s*git\s+\S/i.test(a.text)) result.more.push(a.text)
     // `npx -c "cd x && git push"` runs shell text, `npx tsx -e "..."` runs code.
@@ -626,6 +727,12 @@ function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {
   const values = tail.map((w) => w.text)
   const runtime = tail.find((w) => w.expanded || shellRewrites(w.bare))
 
+  const transport = TALKS_TO_REMOTE.has(name) && values.find(runsTransport)
+  if (transport) {
+    deny(`${quote(transport)} makes git run a transport program. Use an address with https, ssh, git or file.`)
+    return
+  }
+
   if (name === 'commit' || name === 'push') {
     if (context.tool !== 'Bash') {
       deny(`\`git ${name}\` cannot run from ${context.tool}. Run it as one Bash call, so that you are asked about it.`)
@@ -646,6 +753,19 @@ function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {
     const problem = name === 'commit' ? commitProblem(values) : pushProblem(values)
     if (problem) deny(problem)
     else result.gate = name
+    return
+  }
+
+  // Every command that shows commits or differences can also write them to any
+  // file, which includes the files of the gate. Words after `--` count too: git
+  // can read that `--` as the value of the option before it.
+  if (tail.some((w) => isLong(w.text, '--output')) || (tail.some((w) => w.expanded) && OUTPUT_IN_TEXT.test(source))) {
+    deny(`\`--output\` makes \`git ${name}\` write a file. Send the output to a file with \`>\` instead.`)
+    return
+  }
+  const hidden = tail.find((w) => shellRewrites(w.bare) && /^-|[{,]-/.test(w.text))
+  if (hidden) {
+    deny(`${quote(hidden.text)} in \`git ${name}\` is rewritten by the shell and can become another option. Write it in full, or put it in single quotes if it is literal.`)
     return
   }
 

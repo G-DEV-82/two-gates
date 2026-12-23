@@ -410,6 +410,162 @@ describe('no noise outside git', PARALLEL, () => {
   it('another tool', async () => assertPasses(await hook(GIT_GUARD, { tool_name: 'Read', tool_input: { file_path: '/x' } }), 'Read'))
 })
 
+// --- Six more ways past the guard, one rule each -----------------------------
+
+describe('text given to a launcher on standard input', PARALLEL, () => {
+  denied(
+    "echo 'git push' | parallel",
+    'echo push | parallel git',
+    "echo 'git push' | at now",
+    "at now <<< 'git push'",
+    "echo 'git push' | ssh host",
+    "ssh host <<'E'\ngit push\nE",
+    "echo 'git push' |\n  ssh host",
+    "echo 'git push' | { true; ssh host; }",
+    "echo 'git push' | while read -r c; do ssh host \"$c\"; done",
+    "parallel < <(echo 'git push')",
+    "while read -r c; do ssh host \"$c\"; done <<< 'git push'",
+    "while read -r c; do ssh host \"$c\"; done < <(echo 'git push')",
+    "while read -r c; do ssh host \"$c\"; done <<'E'\ngit push\nE",
+    "{ ssh host; } <<< 'git push'",
+    "echo 'git push' > >(ssh host)",
+    "echo 'git push' | tee >(ssh host)",
+    "(true; echo 'git push') | (true; ssh host)",
+    "echo '0 * * * * git push' | crontab -",
+    "echo 'git push' | docker exec -i box sh",
+  )
+  passes(
+    'ssh host "cd app && git status"',
+    'git fetch --quiet && ssh host uptime',
+    'git log --oneline | head -3; ssh host uptime',
+    'ssh host uptime > out.txt; git status',
+    'ssh host uptime | grep git',
+    'ls | parallel wc -l',
+    'for h in a b; do ssh "$h" uptime; done > out.txt; git status',
+    'ssh host uptime > docs/git.txt',
+    'git log | { cat; }; ssh host uptime',
+    'git log > >(cat); ssh host uptime',
+    'git log | docker exec -i box cat',
+  )
+})
+
+describe('a command name written by the shell', PARALLEL, () => {
+  denied(
+    'find . -maxdepth 0 -exec {git,push} \\;',
+    '${x:-git} push',
+    '${x:-git push}',
+    '${x-git} push',
+    '"${x:-git}" push',
+    '${x:=git} push',
+    'find . -maxdepth 0 -exec ${x:-git} push \\;',
+    'g=git; find . -maxdepth 0 -execdir $g push \\;',
+    'docker exec box {git,push}',
+    'fd -x ${x:-git} push',
+    'git-{push,origin}',
+  )
+  passes(
+    'find . -name "*.md" -exec grep -l git {} \\;',
+    'find . -name "*.tmp" -exec rm {} \\; && git status',
+    'code "$HOME/git/app"',
+    'echo ${x:-git}',
+  )
+})
+
+describe('a git transport that runs a program', PARALLEL, () => {
+  denied(
+    "git fetch 'ext::sh -c x ://'",
+    "git fetch 'ext::sh -c x'",
+    "git fetch 'ext://sh -c x'",
+    "git ls-remote 'ext://sh -c x'",
+    "git remote show 'ext::sh -c x'",
+    "git push 'ext::sh -c x' main",
+  )
+  passes(
+    'git fetch https://example.com/x.git main',
+    'git fetch ssh://git@example.com/x.git main',
+    'git ls-remote git@example.com:x.git',
+    "git grep 'std::string'",
+  )
+})
+
+describe('reading commands that write a file', PARALLEL, () => {
+  denied(
+    'git diff --output=.claude/settings.json',
+    'git log --output .git/hooks/pre-commit',
+    'git log --outpu=x',
+    'git show --output=x HEAD',
+    'git stash show -p --output=x',
+    'git reflog --output=x',
+    'git blame --output=x a.ts',
+    'git shortlog --output=x HEAD',
+    'git rev-list --output=x HEAD',
+    'git --no-pager diff --output=x',
+    'git diff {--output=x,HEAD}',
+    'git diff --out{put=x,put=y}',
+    'git diff --no-index -S -- --output=x a b',
+    'o=--output=x; git diff $o',
+  )
+  passes(
+    'git diff > x.diff',
+    'git diff --binary --no-renames HEAD > x.diff',
+    'git log --oneline --output-indicator-new=x -p -1',
+    'git diff HEAD~{2,1}',
+    'git show "$sha" --stat',
+    'git log --since="$day" --oneline',
+    'git ls-files --others',
+  )
+})
+
+describe('the git programs with a dash', PARALLEL, () => {
+  denied(
+    'git-push origin main',
+    '/usr/lib/git-core/git-push origin main',
+    'git-commit -m x',
+    'git-send-pack origin main',
+    'sudo git-push origin main',
+    "bash -c 'git-push origin main'",
+    'echo main | xargs git-push origin',
+    'find . -maxdepth 0 -exec git-push \\;',
+    'docker exec box git-push',
+    'if true; then git-push; fi',
+  )
+  passes(
+    'node scripts/git-guard.mjs',
+    './scripts/git-guard.mjs',
+    'node -e "import(\'./scripts/git-guard.mjs\')"',
+    'python3 -c \'print(open("docs/git-push.md").read())\'',
+    '/usr/lib/git-core/git-diff --stat',
+    'npm install git-cz husky',
+    'npm run git-hooks --silent',
+    'cat docs/git-push.md',
+  )
+})
+
+describe('awk that runs a command', PARALLEL, () => {
+  denied(
+    'awk \'BEGIN{system("git push")}\'',
+    'gawk \'BEGIN{system("git push")}\'',
+    'mawk \'BEGIN { system ("git push") }\'',
+    'awk \'BEGIN{print "x" | "git push"}\'',
+    'awk \'BEGIN{"git push" | getline x}\'',
+    'awk -v c="git push" \'BEGIN{system(c)}\'',
+    'awk -v c="git push" \'BEGIN{print | c}\'',
+    "echo 'git push' | awk '{system($0)}'",
+    "awk 'BEGIN{system(\"git-push\")}'",
+    'busybox awk \'BEGIN{system("git push")}\'',
+    'awk \'/"/{print | "git push"}\' x',
+    'awk \'BEGIN{print "a"|"git push"}\'',
+  )
+  passes(
+    "awk '/git push/{print NR}' docs/x.md",
+    "awk '/git|svn/{print $1}' docs/x.md",
+    "git log --oneline | awk '{print $1}'",
+    'git log --oneline | awk \'{print $1 " | " $2}\'',
+    'awk \'{system("echo " $1)}\' list.txt',
+    "awk '{print}' git notes.txt",
+  )
+})
+
 // --- When the guard does not understand --------------------------------------
 
 describe('what git-guard cannot read, it denies', PARALLEL, () => {

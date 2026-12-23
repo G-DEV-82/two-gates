@@ -46,7 +46,7 @@ I work from anywhere: Claude Code runs in persistent tmux sessions on a remote L
 
 ## Results
 
-In the shop, a private repository, `CLAUDE.md` went from 712 to 214 lines and from 61.6k to about 14k tokens, by moving details to path-scoped rules and other files. Here, 409 tests cover the guards and scripts: `node --test`.
+In the shop, a private repository, `CLAUDE.md` went from 712 to 214 lines and from 61.6k to about 14k tokens, by moving details to path-scoped rules and other files. Here, 521 tests cover the guards and scripts: `node --test`.
 
 ## Install
 
@@ -62,7 +62,8 @@ Then copy the `ask` rules from [examples/settings.json](examples/settings.json):
 ## Limits
 
 - The guard protects against carelessness, not against an adversary with a shell. No gate helps if you say yes without reading.
-- It does not see commits made by scripts or other tools (`npm version`), aliases such as `gp`, gate files rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
+- It does not see git run by the `e` command of `sed`, by `make` or by a script saved in a file.
+- It does not see commits made by other tools (`npm version`), aliases such as `gp`, gate files rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
 - It guards history, not uncommitted work: `git restore .` passes. It does not follow a `cd` into another repository.
 - It is strict: `git merge`, `pull`, `reset`, `clone` and commit messages in a heredoc are denied. Tested on Linux only.
 
