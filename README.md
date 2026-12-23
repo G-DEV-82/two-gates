@@ -6,16 +6,26 @@ A Claude Code plugin with the method I use to build software with AI, in two gat
 
 ```text
 $ git push origin main
-ask:  Gate 2: this sends commits to the remote. Approve only if you have read the diff.
+ask:  Gate 2: this sends commits to the
+      remote. Approve only if you have
+      read the diff.
+
 $ cd app && git push
-deny: Gate 2 (git-guard): `git push` is not in the plain form. Run `git push ...` as one Bash call of its own: [...]
+deny: Gate 2 (git-guard): `git push` is
+      not in the plain form. [...]
+
 $ git reset --hard HEAD~1
-deny: Gate 2 (git-guard): `git reset` is not on the allowlist. [...]
+deny: Gate 2 (git-guard): `git reset` is
+      not on the allowlist. [...]
+
 $ git commit --no-verify -m wip
-deny: Gate 2 (git-guard): `--no-verify` on `git commit` skips the repository's own pre-commit checks. Fix the cause instead.
+deny: Gate 2 (git-guard): `--no-verify`
+      on `git commit` skips the
+      repository's own pre-commit
+      checks. Fix the cause instead.
 ```
 
-These are the answers of its hook, which reads each command before it runs (`[...]` marks a cut).
+These are the answers of its hook, which reads each command before it runs (lines wrapped, `[...]` marks a cut).
 
 ## How I work
 
@@ -61,7 +71,7 @@ Needs `node`, `git` and Claude Code 2.1.295 or later, where a failing hook can b
 
 ## Limits
 
-- The guard protects against carelessness, not against an adversary with a shell. No gate helps if you say yes without reading.
+- The guard protects against carelessness, not against an adversary with a shell. No gate helps if you say yes without reading. Nothing compares the commit with the diff you read.
 - It does not see a command held in a variable or produced by `$(...)` and passed to another program: `g='git push'; ssh host "$g"`.
 - It recognises git through a list of known shells and interpreters: a program outside the list that starts git passes. So do `make`, the `e` command of `sed`, a script saved in a file and other tools (`npm version`).
 - It does not see MCP tools (the example settings ask for a server named `github`), aliases such as `gp`, gate files rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
