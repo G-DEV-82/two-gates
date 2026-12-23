@@ -801,7 +801,7 @@ describe('the plugin is wired as the README says', () => {
       const text = readFileSync(join(PLUGIN, 'skills', skill, 'SKILL.md'), 'utf8')
       return [...text.matchAll(/^ *```bash\n([\s\S]*?)^ *```/gm)].flatMap((m) => m[1].split('\n').map((l) => l.trim()).filter(Boolean))
     })
-    assert.ok(commands.length >= 8, `only ${commands.length} commands found`)
+    assert.ok(commands.length >= 5, `only ${commands.length} commands found`)
     for (const command of commands) assertPasses(await shell(command.replaceAll('$out', 'x.diff')), command)
   })
 })

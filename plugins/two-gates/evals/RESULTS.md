@@ -23,6 +23,8 @@ I ran `fresh-review-fires` again with nothing changed, to read the transcripts: 
 
 I corrected the description of the skill once. The case did not change. After that: 3 of 3 on that case, then the last full round above. Later I changed the description of the agent, to say that it is told not to change files but is not blocked from it, and ran the case again: 3 of 3.
 
+Then I changed the description of `gate-diff`, which now records the diff and no longer empties the staging area. I ran only its case again: 3 of 3.
+
 ## What these numbers do not show
 
 - The correction was measured on the same case that had failed, not on a new one.

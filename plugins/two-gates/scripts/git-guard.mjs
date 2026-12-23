@@ -23,10 +23,15 @@
 // Whoever controls the text of a command controls the ways to hide it. See
 // "Limits" in the README.
 //
-// No dependencies, no network, no files written.
+// For a commit it also says whether what enters is the diff that `gate-diff`
+// recorded. See `changes.mjs`.
+//
+// No dependencies, no network. It writes one note, `.git/two-gates/asked.json`,
+// for `after-commit.mjs`.
 
 import { readFileSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
+import { describe, loadDiff, openRepo, save, staged, why } from './changes.mjs'
 
 const PROJECT_ROOT = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd())
 
@@ -622,7 +627,7 @@ function judge(command, source, context, result) {
   const args = rest.slice(1)
 
   if (isGit(head.text)) {
-    judgeGit({ rest, assigned, skipped, raw: command.raw, source, context }, result)
+    judgeGit({ rest, assigned, skipped, raw: command.raw, source, context, writes: command.words.some(writesFile) }, result)
     return
   }
   const program = dashed(head.text)
@@ -744,7 +749,7 @@ function runsFile(name, words) {
   return words[0] === 'run' && noText.includes('run') // `bun run build`
 }
 
-function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {
+function judgeGit({ rest, assigned, skipped, raw, source, context, writes }, result) {
   const { deny } = result
   const args = rest.slice(1)
 
@@ -805,7 +810,7 @@ function judgeGit({ rest, assigned, skipped, raw, source, context }, result) {
     }
     const problem = name === 'commit' ? commitProblem(values) : pushProblem(values)
     if (problem) deny(problem)
-    else result.gate = name
+    else Object.assign(result, { gate: name, args: values, writes })
     return
   }
 
@@ -875,6 +880,51 @@ function commitProblem(args) {
   return null
 }
 
+// The forms compared before the yes: a plain commit, `-a`, `-am` and `--amend`,
+// with options that only touch the message. Null for any other form.
+const MESSAGE_ONLY = /^(-m[^]+|--message=[^]*|--file=[^]*|--no-edit|--allow-empty|--signoff|-s|--quiet|-q)$/
+function commitForm(args) {
+  const form = { all: false, amend: false }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '-a' || a === '--all' || a === '-am') form.all = true
+    if (a === '--amend') form.amend = true
+    if (['-am', '-m', '--message', '-F', '--file'].includes(a)) i++
+    else if (!['-a', '--all', '--amend'].includes(a) && !MESSAGE_ONLY.test(a)) return null
+  }
+  return form
+}
+
+// Whether a redirection can write a file. The shell opens it before git starts:
+// `git commit -am x > log` empties `log`, and `-a` then commits it. Reading, a
+// copy of another descriptor (`2>&1`) and `/dev/null` write nothing.
+const writesFile = ({ redirect, text }) => Boolean(redirect) && !/^<+&?$/.test(redirect) &&
+  text !== '/dev/null' && !(redirect.endsWith('&') && /^(\d+-?|-)$/.test(text))
+
+// What the person reads about a commit. Whatever goes wrong here ends in NOT
+// COMPARED, and the question is asked anyway.
+function commitVerdict(event, form, writes) {
+  const asked = { id: event.tool_use_id, head: null, list: null }
+  const other = !form ? ['Only a plain commit, -a, -am and', '--amend are compared before the yes.']
+    : writes ? ['The shell writes a file before git runs.'] : null
+  let repo, lines
+  try {
+    if (other) throw null
+    repo = openRepo(event.cwd ?? process.cwd())
+    const now = staged(repo, form.all ? '-u' : null)
+    lines = describe('Gate 2', loadDiff(repo), now)
+    if (form.amend) lines.push('It replaces the last commit.')
+    asked.list = now
+  } catch (error) {
+    lines = ['Gate 2: NOT COMPARED.', ...(other ?? [why(error)]), 'It may differ from what you read.', 'You will see it after the commit.']
+  }
+  try {
+    repo ??= openRepo(event.cwd ?? process.cwd())
+    save(repo, 'asked.json', { ...asked, head: repo.head })
+  } catch { /* after-commit.mjs then says NOT CHECKED */ }
+  return lines
+}
+
 function pushProblem(args) {
   for (const a of args) {
     if (hasLong([a], ['--no-verify'])) return `${quote(a)} on \`git push\` skips the repository's own pre-push checks. Fix the cause instead.`
@@ -928,14 +978,16 @@ function analyse(call, tool) {
     for (const c of commands) judge(c, source, context, result)
     queue.push(...nested, ...result.more.splice(0))
   }
-  return { reasons, gate: result.gate }
+  return { reasons, gate: result.gate, args: result.args, writes: result.writes }
 }
 
 // --- Input and output --------------------------------------------------------
 
-function answer(decision, reason) {
+const RECORD = /\.git\/+(worktrees\/+[^/\s]+\/+)?two-gates(?![\w.-])/i
+
+function answer(decision, reason, updatedInput) {
   process.stdout.write(JSON.stringify({
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason },
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason, updatedInput },
   }))
 }
 
@@ -968,10 +1020,16 @@ function main() {
   }
 
   if (verdict.reasons.length) deny('Gate 2 (git-guard): ' + [...new Set(verdict.reasons)].join('\n'))
-  if (verdict.gate) {
-    answer('ask', verdict.gate === 'commit'
-      ? 'Gate 2: this creates a commit. Approve only if you have read the diff.'
-      : 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+  if (verdict.gate !== 'commit' && RECORD.test(command)) {
+    deny('Gate 2 (git-guard): the command names the folder of the record that the commit is compared with. Only the scripts of the plugin use it.')
+  }
+  if (verdict.gate === 'push') answer('ask', 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+  if (verdict.gate === 'commit') {
+    // An `ask` rule in the settings hides the reason of a hook but not the
+    // description of the call, so the text goes there. `updatedInput` replaces
+    // the whole input: every other field is copied as it is.
+    const lines = commitVerdict(event, commitForm(verdict.args), verdict.writes)
+    answer('ask', `${lines[0]} Approve only if you have read the diff.`, { ...event.tool_input, description: lines.join('\n') })
   }
   process.exit(0)
 }

@@ -1,5 +1,5 @@
 {
-  "description": "Gate 2: asks before a plain commit or push, denies every git command that is not on its allowlist, and protects the files that make up the gate.",
+  "description": "Gate 2: asks before a plain commit or push, denies every git command that is not on its allowlist, and protects the files that make up the gate. After a commit it checks that the commit is the one approved.",
   "hooks": {
     "PreToolUse": [
       {
@@ -23,6 +23,19 @@
             "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/file-guard.mjs"],
             "timeout": 10,
             "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/after-commit.mjs"],
+            "timeout": 10
           }
         ]
       }
