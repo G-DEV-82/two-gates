@@ -181,6 +181,23 @@ const INTERPRETERS = new Set([
   ...SHELLS,
   'node', 'nodejs', 'deno', 'bun', 'python', 'python2', 'python3', 'perl', 'ruby', 'php',
 ])
+// Options that run the text after them as code. The same letter changes meaning:
+// `-E` is code for perl but not for python3 or bash, `-r` is code for php and a
+// library for ruby and node. A letter counts anywhere in a group, up to one that
+// takes the rest of the word as its value (`-Mstrict`).
+const SHELL_CODE = /^-[A-Za-z]*c/
+const JS_CODE = /^-[a-z]*[ep]|^--(eval|print)(=|$)/
+const PYTHON_CODE = /^-[^WXm-]*c/
+const CODE_OPTION = {
+  fish: /^-[A-Za-z]*[cC]|^--(c|init-c)/,
+  node: JS_CODE, nodejs: JS_CODE, bun: JS_CODE, deno: /^--eval(=|$)/,
+  python: PYTHON_CODE, python2: PYTHON_CODE, python3: PYTHON_CODE,
+  perl: /^-[^MmIx-]*[eE]/,
+  ruby: /^-[^rIEKTWxCF-]*e/,
+  php: /^-[^dcfFztS-]*[rRBE]|^--(run|process-(begin|code|end))(=|$)/,
+}
+const CODE_SUBCOMMAND = { deno: 'eval', bun: 'exec' }
+// The same for a program that is not in these lists, such as `npx -c`.
 const CODE_FLAG = /^-[A-Za-z]*[cep]$|^--(eval|print|command)(=|$)/
 const SCRIPT_FILE = /\.(sh|bash|zsh|mjs|cjs|js|mts|cts|ts|tsx|py|pl|rb|php)$/
 // A file name that is standard input.
@@ -634,8 +651,8 @@ function judge(command, source, context, result) {
   }
 
   if (INTERPRETERS.has(name)) {
-    const runsCode = args.some((a) => CODE_FLAG.test(a.text) || (a.text.startsWith('-') && NAMES_GIT.test(a.text)))
-    if ((runsCode || !runsFile(name, args.map((a) => a.text))) && sourceNamesGit) {
+    const words = args.map((a) => a.text)
+    if (sourceNamesGit && (runsCode(name, words) || !runsFile(name, words))) {
       deny(`\`${name}\` runs code given as text or on standard input, and the command names git. Write the git command directly, in a call of its own.`)
     }
     return
@@ -695,6 +712,22 @@ function judge(command, source, context, result) {
   })
 }
 
+// Whether word `i` is a script file, and not the value of an option.
+const isScript = (name, words, i) => !words[i].startsWith('-') && SCRIPT_FILE.test(words[i]) &&
+  !(FILE_OPTIONS.has(words[i - 1]) && !(words[i - 1] === '-r' && SHELLS.includes(name)))
+
+// Whether an interpreter runs code written in its arguments. A file name after
+// that code is only an argument: `php -r '...' x.php`. An option after the file
+// belongs to the script, so it counts only if its value names git.
+function runsCode(name, words) {
+  const option = CODE_OPTION[name] ?? SHELL_CODE
+  const subcommand = words.find((w) => w === CODE_SUBCOMMAND[name] || RUNS_NO_TEXT[name]?.includes(w))
+  const script = words.findIndex((_, i) => isScript(name, words, i))
+  return (subcommand && subcommand === CODE_SUBCOMMAND[name]) || words.some((w, i) =>
+    (option.test(w) && (script === -1 || i < script || NAMES_GIT.test(words[i + 1]))) ||
+    /^data:/i.test(w) || (w.startsWith('-') && NAMES_GIT.test(w)))
+}
+
 // Whether an interpreter runs a file, and not the text on standard input. The
 // first word that settles it decides: in `python3 - x.py` and `bash -s x.sh` the
 // file name is only an argument, in `python3 x.py -` the dash is.
@@ -706,8 +739,7 @@ function runsFile(name, words) {
   for (const [i, text] of words.entries()) {
     if (input.test(text) || STDIN_FILE.test(text)) return false
     if ((i === 0 || text.startsWith('--')) && text !== 'run' && [...noText, '--version'].includes(text)) return true
-    const ofOption = FILE_OPTIONS.has(words[i - 1]) && !(shell && words[i - 1] === '-r')
-    if (!text.startsWith('-') && SCRIPT_FILE.test(text) && !ofOption) return true
+    if (isScript(name, words, i)) return true
   }
   return words[0] === 'run' && noText.includes('run') // `bun run build`
 }

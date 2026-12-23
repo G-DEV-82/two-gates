@@ -512,6 +512,48 @@ describe('an interpreter that reads its code from standard input, with a script 
   )
 })
 
+describe('code written as an argument, with a script name after it', PARALLEL, () => {
+  denied(
+    "php -r 'system(\"git push\");' x.php",
+    "php -nr 'system(\"git push\");' x.php",
+    "php -R 'system(\"git push\");' x.php",
+    "php --run 'system(\"git push\");' x.php",
+    "perl -E 'system(\"git push\")' x.pl",
+    "perl -nE 'system(\"git push\")' x.pl",
+    "perl -Mstrict -E 'system(\"git push\")' x.pl",
+    "deno eval 'run(\"git push\")' x.ts",
+    "deno --log-level debug eval 'run(\"git push\")' x.ts",
+    "bun exec 'git push' x.ts",
+    "bash -cx 'git push' x.sh",
+    "node --import 'data:text/javascript,run(\"git push\")' x.js",
+    // Already denied before this rule was written for each program.
+    "bash -lc 'git push' x.sh",
+    "python3 -Bc 'import os; os.system(\"git push\")' x.py",
+    "ruby -ne 'system(\"git push\")' x.rb",
+    "node -pe 'run(\"git push\")' x.js",
+    "bun -e 'run(\"git push\")' x.ts",
+    'bash x.sh -c "git push"',
+  )
+  passes(
+    // The same letters, with another meaning.
+    'git status; python3 -E x.py',
+    'git status; bash -E x.sh',
+    'git status; bash -e x.sh',
+    'git status; node -c x.js',
+    'git status; php -c php.ini x.php',
+    'git status; ruby -r json x.rb',
+    'git status; ruby -rset x.rb',
+    'git status; perl -MFile::Temp x.pl',
+    'git status; deno task eval',
+    'git diff | node -r ./setup.js tools/stat.mjs -',
+    'git log | perl scripts/x.pl',
+    // After the file, an option belongs to the program in that file.
+    'git diff | php x.php -r a',
+    'git log | perl x.pl -E a',
+    'git log | python3 x.py -c conf',
+  )
+})
+
 describe('a command name written by the shell', PARALLEL, () => {
   denied(
     'find . -maxdepth 0 -exec {git,push} \\;',
