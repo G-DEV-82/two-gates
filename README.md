@@ -63,6 +63,7 @@ Then copy the `ask` rules from [examples/settings.json](examples/settings.json):
 
 - The guard protects against carelessness, not against an adversary with a shell. No gate helps if you say yes without reading.
 - It does not see git run by the `e` command of `sed`, by `make` or by a script saved in a file.
+- It does not see a command held in a variable or produced by `$(...)` and passed to another program: `g='git push'; ssh host "$g"`.
 - It does not see commits made by other tools (`npm version`), aliases such as `gp`, gate files rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
 - It guards history, not uncommitted work: `git restore .` passes. It does not follow a `cd` into another repository.
 - It is strict: `git merge`, `pull`, `reset`, `clone` and commit messages in a heredoc are denied. Tested on Linux only.
