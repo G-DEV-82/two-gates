@@ -7,8 +7,9 @@
 // when the file is one of those that make up the gate.
 //
 // To protect more files, list them in `.claude/protected-paths.txt` in your
-// project: one path per line, relative to the project root, `dir/**` for a
-// whole directory, `#` for comments.
+// project: one path per line, relative to the project root, `#` at the start for
+// a comment. A folder (`dir`, `dir/` or `dir/**`) protects everything in it. There
+// are no other patterns: with a line such as `*.pem` every edit is denied.
 //
 // It can also be asked directly, and exits 2 if the path is protected:
 //   node file-guard.mjs --check <path>
@@ -16,58 +17,75 @@
 // Writes made by a shell command are not seen here. See "Limits" in the README.
 // Like git-guard, it denies whatever it cannot read. No dependencies.
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 
 const PROJECT_ROOT = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd())
 const USER_CONFIG = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
 const EXTRA_LIST = '.claude/protected-paths.txt'
 
-const PROTECTED = [
-  '.claude/settings.json',
-  '.claude/settings.local.json',
-  '.claude/hooks/**',
-  EXTRA_LIST,
-  '.githooks/**',
-  '.husky/**',
+// Each rule with its path. A folder protects everything in it.
+const RULES = [
+  ...['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/**', EXTRA_LIST].map(inProject),
+  ['user settings.json', join(USER_CONFIG, 'settings.json')],
+  ['git configuration of the user', join(homedir(), '.gitconfig')],
+  ['git configuration of the user', join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'git/config')],
 ]
+if (process.env.CLAUDE_PLUGIN_ROOT) RULES.push(['this plugin', process.env.CLAUDE_PLUGIN_ROOT])
+// These are protected in any folder, by name.
+const ANYWHERE = ['.git', '.githooks', '.husky']
 
-function extraPaths() {
-  const file = join(PROJECT_ROOT, EXTRA_LIST)
-  if (!existsSync(file)) return []
-  return readFileSync(file, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
+function inProject(rule) {
+  return [rule, resolve(PROJECT_ROOT, rule.replace(/(^|\/)\*\*$/, ''))]
 }
 
-// The path with symbolic links resolved, also when the file does not exist yet.
+function extraRules() {
+  const file = join(PROJECT_ROOT, EXTRA_LIST)
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((line) => {
+    const rule = inProject(line)
+    // It would protect nothing, unless it is a name that exists: `app/[id]`.
+    if (/[*?[\\]|^[!~]|\s#/.test(line.replace(/\/\*\*$/, '')) && line !== '**' && !existsSync(rule[1])) {
+      deny(`file-guard: ${EXTRA_LIST} has a line that is not a path: \`${line}\`. Until the person corrects it, every edit is denied. Allowed: a file or a folder, without patterns.`)
+    }
+    return rule
+  })
+}
+
+// The path with symbolic links resolved, also when the file, or the target of a
+// link, does not exist yet.
 function realPath(path) {
   let existing = path
-  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing)
-  return join(realpathSync(existing), relative(existing, path))
+  while (!lstatSync(existing, { throwIfNoEntry: false }) && dirname(existing) !== existing) existing = dirname(existing)
+  const rest = relative(existing, path)
+  if (existsSync(existing)) return join(realpathSync(existing), rest)
+  return realPath(resolve(realpathSync(dirname(existing)), readlinkSync(existing), rest))
 }
 
 // Compared in lower case: on macOS and Windows `.GIT/config` is `.git/config`.
-function matches(root, path, rules) {
-  const inside = relative(root, path).replaceAll('\\', '/')
-  if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return null
-  const name = inside.toLowerCase()
-  return rules.find((rule) => {
-    const r = rule.replace(/^\.\//, '').toLowerCase()
-    if (r === '**') return true
-    return r.endsWith('/**') ? name === r.slice(0, -3) || name.startsWith(r.slice(0, -2)) : name === r
-  }) ?? null
+const plain = (path) => `${path.replaceAll('\\', '/').toLowerCase()}/`
+
+// A git folder can have any name, as `.bare` next to its worktrees. A worktree
+// can also be inside it, and that is ordinary work.
+function inGitFolder(path) {
+  for (let at = path; dirname(at) !== at; at = dirname(at)) {
+    if (existsSync(join(at, '.git'))) return false
+    if (['HEAD', 'objects', 'refs'].every((name) => existsSync(join(at, name)))) return true
+  }
+  return false
 }
 
-// The rule that protects this path, or null.
-function protectedBy(path) {
-  const plain = resolve(PROJECT_ROOT, path)
-  const rules = [...PROTECTED, ...extraPaths()]
-  for (const [root, target] of [[PROJECT_ROOT, plain], [realPath(PROJECT_ROOT), realPath(plain)]]) {
-    if (target.replaceAll('\\', '/').toLowerCase().split('/').includes('.git')) return '.git/**'
-    const rule = matches(root, target, rules)
-    if (rule) return rule
-    if (matches(USER_CONFIG, target, ['settings.json'])) return 'user settings.json'
-    if (process.env.CLAUDE_PLUGIN_ROOT && matches(process.env.CLAUDE_PLUGIN_ROOT, target, ['**'])) return 'this plugin'
+// The rule that protects this path, or null. Both the path and what is protected
+// can be links, so each is compared as it is written and as it really is.
+function protectedBy(path, cwd = '') {
+  const given = resolve(PROJECT_ROOT, cwd, path.replace(/^~(?=\/|$)/, homedir()))
+  const rules = [...RULES, ...extraRules()]
+  for (const target of [given, realPath(given)]) {
+    const folder = ANYWHERE.find((name) => plain(target).includes(`/${name}/`)) ?? (inGitFolder(target) && '.git')
+    if (folder) return `${folder}/**`
+    const rule = rules.find(([, at]) => [at, realPath(at)].some((root) => plain(target).startsWith(plain(root))))
+    if (rule) return rule[0]
   }
   return null
 }
@@ -80,9 +98,9 @@ function deny(reason) {
   process.exit(2) // the exit code that always blocks
 }
 
-function check(paths) {
+function check(paths, cwd) {
   for (const path of paths) {
-    const rule = protectedBy(path)
+    const rule = protectedBy(path, cwd)
     if (rule) {
       deny(`Gate 2 (file-guard): \`${path}\` is protected by the rule \`${rule}\`. It is part of the gate, and a gate that a session can take apart is not a gate. If the change is needed, the person makes it in their own editor.`)
     }
@@ -108,7 +126,7 @@ function main() {
   const paths = [input.file_path, input.notebook_path, input.path, ...(Array.isArray(input.edits) ? input.edits.map((e) => e?.file_path) : [])]
     .filter((p) => typeof p === 'string' && p !== '')
   if (paths.length === 0) deny('file-guard: the call names no file. What the guard cannot see it does not approve.')
-  check(paths)
+  check(paths, event.cwd)
   process.exit(0)
 }
 

@@ -11,7 +11,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -21,26 +21,33 @@ const NO_PROGRAMS = [
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'hook.post-index-change.enabled=false',
   '-c', 'core.fsmonitor=false',
+  '-c', 'core.splitIndex=false', // or `git add` on a copy replaces the shared part of the real index
 ]
 const RAW = ['-r', '-z', '--raw', '--no-renames', '--no-abbrev', '--ignore-submodules=none']
 const PATCH = ['-p', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
 const ELSEWHERE = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)$/
 
+// What the person is told when it is known, at most 40 characters.
+class Reason extends Error {}
+export const MERGE = ['This closes a merge. What it drops from', 'the other branch is in no diff.']
+
 // --- Reading the repository --------------------------------------------------
 
-export function openRepo(cwd, limit = 5000) { // the hook has 10 seconds
-  if (Object.keys(process.env).some((name) => ELSEWHERE.test(name))) throw new Error('the environment names another repository')
+export function openRepo(folderNow, limit = 5000, warnings = 'pipe') { // the hook has 10 seconds
+  if (Object.keys(process.env).some((name) => ELSEWHERE.test(name))) throw new Reason('A GIT_ variable names a repository.')
+  const cwd = realpathSync(folderNow) // the paths that git gives start from the real folder
   const end = Date.now() + limit
   const git = (args, { env, at = cwd, to = 'pipe' } = {}) => execFileSync('git', [...NO_PROGRAMS, ...args], {
-    cwd: at, env: { ...process.env, ...env }, input: '', stdio: ['pipe', to, 'pipe'],
+    cwd: at, env: { ...process.env, ...env }, input: '', stdio: ['pipe', to, warnings],
     timeout: Math.max(1, end - Date.now()), killSignal: 'SIGKILL', maxBuffer: 2 ** 30,
   })
   const read = (...args) => git(args).toString().replace(/\n$/, '')
-  const [top, ...inside] = read('rev-parse', '--show-toplevel', '--git-path', 'index', '--git-path', 'objects', '--git-path', 'two-gates').split('\n')
-  const [index, objects, folder] = inside.map((path) => resolve(cwd, path))
-  let head
-  try { head = read('rev-parse', '-q', '--verify', 'HEAD^{commit}') } catch { head = read('hash-object', '-t', 'tree', '--stdin') } // the empty tree
-  return { git, top, index, objects, folder, head }
+  const [top, dir, ...inside] = read('rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-path', 'index', '--git-path', 'objects', '--git-path', 'two-gates', '--git-path', 'MERGE_HEAD').split('\n')
+  const [index, objects, folder, merge] = inside.map((path) => resolve(cwd, path))
+  const empty = read('hash-object', '-t', 'tree', '--stdin') // the empty tree
+  let head = empty
+  try { head = read('rev-parse', '-q', '--verify', 'HEAD^{commit}') } catch { /* no commit yet */ }
+  return { git, read, top, dir, index, objects, folder, head, empty, merging: existsSync(merge) }
 }
 
 // In the order of git, by path. Names are kept as bytes (latin1), so that two of
@@ -65,13 +72,18 @@ export function staged(repo, add, use = () => {}) {
       utimesSync(env.GIT_INDEX_FILE, time, time)
     }
     if (add) repo.git(['add', add], { env, at: repo.top })
-    if (repo.git(['ls-files', '-u'], { env, at: repo.top }).length) throw new Error('there are conflicts')
-    const diff = (options, to) => repo.git(['diff-index', '--cached', '--ita-invisible-in-index', ...options, repo.head], { env, to })
-    const list = parse(diff(RAW))
+    if (repo.git(['ls-files', '-u'], { env, at: repo.top }).length) throw new Reason('There are unresolved conflicts.')
+    const diff = (options, more) => repo.git([...options, '--cached', '--ita-invisible-in-index', repo.head], { env, ...more })
+    const list = parse(diff(['diff-index', ...RAW]))
     // `git commit -a` leaves out a submodule hidden by this setting, `git add -u` does not.
     if (add === '-u' && list.some((change) => /^:(\d+ )?160000 /.test(change)) &&
-      repo.git(['config', '--default', 'none', '--get', 'diff.ignoreSubmodules']).toString() !== 'none\n') throw new Error('a submodule may be left out')
-    use(list, (to) => diff(PATCH, to))
+      repo.git(['config', '--default', 'none', '--get', 'diff.ignoreSubmodules']).toString() !== 'none\n') throw new Reason('A submodule may be left out.')
+    // `-diff` and `binary` in the attributes hide a text, so they are read from
+    // the empty tree. But then git knows of no filter, and could take a file from
+    // the working tree as it is: so it runs where there is none.
+    use(list, (to) => diff(['-c', 'core.attributesFile=/dev/null', 'diff-index', ...PATCH], {
+      to, at: tmp, env: { ...env, GIT_ATTR_SOURCE: repo.empty, GIT_ATTR_NOSYSTEM: '1', GIT_DIR: repo.dir, GIT_WORK_TREE: tmp },
+    }))
     return list
   } finally {
     rmSync(tmp, { recursive: true, force: true })
@@ -94,9 +106,13 @@ export function load(repo, name) {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
 }
 export function loadDiff(repo) {
-  const record = load(repo, 'diff.json')
-  if (record && codeOf(record.list) !== record.code) throw new Error('the record is damaged')
-  return record
+  let record
+  try {
+    record = load(repo, 'diff.json')
+    if (record && codeOf(record.list) !== record.code) throw null
+  } catch { throw new Reason('The record of the diff is damaged.') }
+  // What HEAD has received since then, line by line.
+  return record && { ...record, done: new Set(committed(repo, record.head ?? repo.head)) }
 }
 
 // --- What the person reads: at most 40 characters a line ---------------------
@@ -124,21 +140,22 @@ function age(at) {
 export function describe(title, record, now) {
   if (!now.length) return [`${title}: NO FILE CHANGES.`]
   if (!record) return [`${title}: NO DIFF RECORDED.`, 'Nothing was compared.', ...names(`This commit changes ${files(now.length)}`, now)]
-  const { code, list } = record
+  const { code, list, done } = record
   const given = new Set(list), givenPaths = new Set(list.map(pathOf)), nowPaths = new Set(now.map(pathOf))
   const other = now.filter((change) => !given.has(change))
   const changed = other.filter((change) => givenPaths.has(pathOf(change)))
   const never = other.filter((change) => !givenPaths.has(pathOf(change)))
-  const left = list.filter((change) => !nowPaths.has(pathOf(change)))
-  const leftOut = names(`Left out (${left.length})`, left)
+  const absent = list.filter((change) => !nowPaths.has(pathOf(change)))
+  const already = absent.filter((change) => done.has(change)), left = absent.filter((change) => !done.has(change))
+  const rest = [...names(`Left out (${left.length})`, left), ...names(`Already committed (${already.length})`, already)]
   if (other.length) {
     return [
       `${title}: DIFFERENT from diff ${code}.`, `Recorded ${age(record.at)}.`,
-      ...names(`Changed after it (${changed.length})`, changed), ...names(`Never in it (${never.length})`, never), ...leftOut,
+      ...names(`Not as in it (${changed.length})`, changed), ...names(`Never in it (${never.length})`, never), ...rest,
     ]
   }
   const ask = `Is ${code} the diff you read?`
-  if (left.length) return [`${title}: PART of diff ${code}.`, `${now.length} of ${files(list.length)}, recorded ${age(record.at)}.`, ...leftOut, ask]
+  if (absent.length) return [`${title}: PART of diff ${code}.`, `${now.length} of ${files(list.length)}, recorded ${age(record.at)}.`, ...rest, ask]
   return [`${title}: SAME as diff ${code}.`, `${files(now.length)}, recorded ${age(record.at)}.`, ask]
 }
 
@@ -149,4 +166,4 @@ export function between(approved, real) {
   return [...new Map(differ.map((change) => [pathOf(change), change])).values()]
 }
 
-export const why = (error) => (error.code === 'ETIMEDOUT' ? 'Git took more than 5 seconds.' : 'The changes could not be read.')
+export const why = (error) => (error.code === 'ETIMEDOUT' ? 'Git took more than 5 seconds.' : error instanceof Reason ? error.message : 'The changes could not be read.')

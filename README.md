@@ -56,7 +56,7 @@ The [sandbox](https://code.claude.com/docs/en/sandboxing) limits files and netwo
 
 ## Evidence
 
-- **Tests**: 1444 for the guards and scripts, also in CI.
+- **Tests**: 1592 for the guards and scripts, also in CI.
 - **Evals**: six cases, three runs each (23 December 2026, `claude-sonnet-5-6`, Claude Code 2.1.357). The right skill fired 15 times out of 15, and none in the 3 control runs, after I rewrote one description that had fired once in 6. They measure only whether a skill fires, not the quality of the work. [Details](plugins/two-gates/evals/RESULTS.md).
 - **Use**: two private projects, an online shop before launch and a trading system, now paused.
 

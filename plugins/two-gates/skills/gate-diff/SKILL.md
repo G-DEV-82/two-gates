@@ -1,9 +1,9 @@
 ---
 name: gate-diff
-description: Writes the complete diff of the working tree for gate 2, with modified, deleted, new and binary files, checks that nothing is missing, and records it so that the commit can be compared with it. Use it when the code is finished, before the review and the report. It never commits.
+description: Writes the complete diff of the working tree for gate 2, with modified, deleted, new and binary files, names those that cannot be read in it, and records it so that the commit can be compared with it. Use it when the code is finished, before the review and the report. It never commits.
 argument-hint: "<output-file>"
 arguments: out
-allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/scripts/gate-diff.mjs" *) Bash(git status *) Bash(grep -c *) Bash(wc *)
+allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/scripts/gate-diff.mjs" *) Bash(grep -E *) Bash(wc *)
 ---
 
 # Gate diff
@@ -18,19 +18,14 @@ From the root of the repository, one command per call:
    ```bash
    "${CLAUDE_PLUGIN_ROOT}/scripts/gate-diff.mjs" $out
    ```
-   It covers modified, deleted, new and binary files, and does not touch the staging area. It prints a code of six characters, which is also in the first line of the file.
-2. Check that the diff is complete: count its entries and the changed files.
+   It covers modified, deleted, new and binary files, and does not touch the staging area. It prints a code of six characters, which is also in the first line of the file. Pass on to the person whatever git warns about, and the notice of a merge.
+2. Look for changes that nobody can read in the diff.
    ```bash
-   grep -c '^diff --git' $out
-   git status --porcelain --no-renames --untracked-files=all | wc -l
+   grep -E -B 7 '^(GIT binary patch|[+-]Subproject commit )' $out
    ```
-   If the two numbers differ, list both sides, the first command without `-c` and the second without `| wc -l`. Find the path and explain the difference in the report. Nothing is missing in these cases:
-   - A file replaced by a link, or a link by a file: 2 entries, 1 line. Git writes a deletion and a new file.
-   - A file added with `git add` and then deleted: 0 entries, 1 line. It is neither in the last commit nor in the working tree.
-   - A change staged and then undone: 0 entries, 1 line. The file is again as in the last commit.
-   - A submodule with changes inside that it has not committed: 0 entries, 1 line. This commit cannot contain them.
-
-   A change is missing when a path is not the same in the last commit and in the working tree, none of these cases explains it, and the diff has no entry for it. Only then stop: report the path and do not hand over the file.
+   No output, with exit code 1, means that there are none. Otherwise each match belongs to the `diff --git` line above it. Name these files to the person, one by one, when you hand over the diff:
+   - `GIT binary patch`: a binary, or a text that git takes for one. Its content is not readable.
+   - `Subproject commit`: a submodule, or a folder with its own `.git`. The diff has only the id of a commit, and the files inside do not enter the repository.
 3. Measure it, in lines and bytes, for the report.
    ```bash
    wc -l -c $out

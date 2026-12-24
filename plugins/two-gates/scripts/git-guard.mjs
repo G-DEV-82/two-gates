@@ -31,7 +31,7 @@
 
 import { readFileSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
-import { describe, loadDiff, openRepo, save, staged, why } from './changes.mjs'
+import { describe, loadDiff, MERGE, openRepo, save, staged, why } from './changes.mjs'
 
 let projectRoot
 
@@ -195,8 +195,8 @@ const LOOP_ENDS = new Set(['done', 'fi', 'esac'])
 // What the shell takes before a `case`: `time -p case`, `coproc NAME case`.
 const NAMED = new Set(['coproc', 'function'])
 const BEFORE_CASE = new Set([...KEYWORDS, ...NAMED, 'time', '-p', '--'])
-function opensCase({ words }) {
-  const at = words.findIndex((w) => w.text === 'case')
+function opens(keyword, words) {
+  const at = words.findIndex((w) => w.text === keyword)
   return at !== -1 && words.slice(0, at).every((w, i) => BEFORE_CASE.has(w.text) || NAMED.has(words[i - 1]?.text))
 }
 
@@ -539,6 +539,7 @@ function scan(src) {
   let start = 0
   let waiting = [] // heredocs opened on this line
   let comment = false
+  let test = false // between `[[` and `]]`
   let i = 0
   // Whether a command receives text from a pipe or from `<(...)`. A pipe feeds
   // one command, or everything inside a group or a loop.
@@ -551,6 +552,9 @@ function scan(src) {
 
   const endWord = () => {
     if (current) words.push(current)
+    // After `_` come the words of a launcher: `ssh host '[[ ... ]]'`.
+    if (current?.bare === '[[') test ||= words[0].text === '_' || opens('[[', words)
+    if (current?.bare === ']]') test = false
     current = null
   }
   const endCommand = (at) => {
@@ -578,7 +582,11 @@ function scan(src) {
 
     if (src.startsWith('\\\n', i)) { i += 2; continue }
 
-    if (ch === '#' && !current) {
+    // In `[[ $l =~ ^(#|$) ]]` these are characters of the pattern, or operators
+    // of the test. After `<` a parenthesis still opens a command.
+    const literal = test && current?.bare !== ']]' && '#()|&'.includes(ch) && !/[<>]/.test(src[i - 1])
+
+    if (ch === '#' && !current && !literal) {
       comment = true
       while (i < src.length && src[i] !== '\n') i++
       continue
@@ -629,10 +637,17 @@ function scan(src) {
         // The shell writes a part of it, or there are two for one command.
         if (owner.heredoc || (!literal && /[$`]/.test(body))) owner.heredocUnclear = true
         owner.heredoc += body
+        owner.heredocLiteral = literal
         if (!literal) nested.push(...expansions(body))
       }
       waiting = []
       start = i
+      continue
+    }
+
+    if (literal) {
+      current ??= word('')
+      current.text += ch; current.bare += ch; i++
       continue
     }
 
@@ -679,6 +694,7 @@ function scan(src) {
 
   if (waiting.length) throw new Unreadable('a heredoc is never closed')
   endCommand(src.length)
+  if (test) throw new Unreadable('a `[[` is never closed')
   // `while ...; done <<< x` and `{ ...; } <<< x` give the text to every command
   // inside. Which ones are inside is not worked out: all those before get it.
   commands.forEach((c, at) => {
@@ -876,11 +892,11 @@ function startsReader(args, source) {
 // shows all of it. The answer is shell code, to be judged like any other command;
 // or '' if there is nothing more to read; or null, and then it is denied.
 //
-// Code written in full in an argument is judged alone: `git diff` before
-// `node -e "console.log(1)"` does not matter. Code that comes from a variable or
-// from standard input is read only if git is just a folder in the command. A path
-// can be cut down to `git` (`${g%/*}`), or its slash can become a space, so
-// whatever is not in one of these forms stays denied.
+// Code written in full, in an argument or in a heredoc with a quoted delimiter, is
+// judged alone: `git diff` before `node -e "console.log(1)"` does not matter. Code
+// that comes from elsewhere is read only if git is just a folder in the command.
+// A path can be cut down to `git` (`${g%/*}`), or its slash can become a space,
+// so whatever is not in one of these forms stays denied.
 function writtenCode(language, args, command, text, context, assigned) {
   const shell = language === 'shell'
   const onlyFolder = !namesProgram(text)
@@ -890,6 +906,7 @@ function writtenCode(language, args, command, text, context, assigned) {
   const words = args.map((a) => a.text)
   const starts = STARTS_PROGRAM[language]
   const safe = (code) => (shell ? code : starts.test(text) ? null : '')
+  const alone = (own) => (!NAMES_GIT.test(own) && !(starts?.test(own) && /env/i.test(own)))
   const readsInput = command.fed || command.words.some((w) => /^<(?!<$)/.test(w.redirect || ''))
 
   // Code in an argument.
@@ -903,15 +920,17 @@ function writtenCode(language, args, command, text, context, assigned) {
     if (readsInput || command.heredoc) return null
     if (shell) return assigned && NAMES_GIT.test(code) ? null : code
     // All the words count: there can be more code after the first.
-    const own = words.join('\n')
-    return (code || words[at].includes('=')) && !NAMES_GIT.test(own) && !(starts.test(own) && /env/i.test(own)) ? '' : null
+    return (code || words[at].includes('=')) && alone(words.join('\n')) ? '' : null
   }
-  if (!onlyFolder || readsInput) return null
+  if (readsInput) return null
   // Code in a heredoc.
   if (command.heredoc) {
     const readsIt = words.length === 0 || (words[0] === '-' && (!shell || words.length === 1))
-    return readsIt && !command.heredocUnclear ? safe(command.heredoc) : null
+    if (!readsIt || command.heredocUnclear) return null
+    if (onlyFolder) return safe(command.heredoc)
+    return command.heredocLiteral && alone([...words, command.heredoc].join('\n')) ? (shell ? command.heredoc : '') : null
   }
+  if (!onlyFolder) return null
   // A file, by any name. `run` and `exec` of deno and bun are not files.
   return language !== 'deno' && language !== 'bun' && /^(?!\/+(dev|proc)\/)[\w~./]/.test(words[0] ?? '') ? '' : null
 }
@@ -1098,16 +1117,18 @@ function commitProblem(args) {
 }
 
 // The forms compared before the yes: a plain commit, `-a`, `-am` and `--amend`,
-// with options that only touch the message. Null for any other form.
-const MESSAGE_ONLY = /^(-m[^]+|--message=[^]*|--file=[^]*|--no-edit|--allow-empty|--signoff|-s|--quiet|-q)$/
+// with options that only touch the message or the signature. Null for any other
+// form. The lists are closed: `-i` or `-o` in a group would change the files.
+const MESSAGE_ONLY = /^(-m[^]+|-S[^]*|--(message|file|trailer|gpg-sign)=[^]*|--(no-edit|allow-empty|signoff|quiet|verbose|gpg-sign|no-gpg-sign))$/
+const GROUP = /^-(?=.)[aqsv]*m?$/
 function commitForm(args) {
   const form = { all: false, amend: false }
   for (let i = 0; i < args.length; i++) {
-    const a = args[i]
-    if (a === '-a' || a === '--all' || a === '-am') form.all = true
+    const a = args[i], group = GROUP.test(a)
+    if (a === '--all' || (group && a.includes('a'))) form.all = true
     if (a === '--amend') form.amend = true
-    if (['-am', '-m', '--message', '-F', '--file'].includes(a)) i++
-    else if (!['-a', '--all', '--amend'].includes(a) && !MESSAGE_ONLY.test(a)) return null
+    if ((group && a.endsWith('m')) || ['--message', '-F', '--file', '--trailer'].includes(a)) i++
+    else if (!group && !['--all', '--amend'].includes(a) && !MESSAGE_ONLY.test(a)) return null
   }
   return form
 }
@@ -1121,15 +1142,16 @@ const writesFile = ({ redirect, text }) => Boolean(redirect) && !/^<+&?$/.test(r
 
 // What the person reads about a commit. Whatever goes wrong here ends in NOT
 // COMPARED, and the question is asked anyway.
-function commitVerdict(event, form) {
-  const asked = { id: event.tool_use_id, head: null, list: null }
+function commitVerdict(event, args) {
+  const form = commitForm(args)
+  const asked = { id: event.tool_use_id, head: null, list: null, amend: form?.amend ?? args.some((a) => isLong(a, '--amend')) }
   const other = form ? null : ['Only a plain commit, -a, -am and', '--amend are compared before the yes.']
   let repo, lines
   try {
     if (other) throw null
     repo = openRepo(event.cwd ?? process.cwd())
     const now = staged(repo, form.all ? '-u' : null)
-    lines = describe('Gate 2', loadDiff(repo), now)
+    lines = repo.merging ? ['Gate 2: NOT COMPARED.'] : describe('Gate 2', loadDiff(repo), now)
     if (form.amend) lines.push('It replaces the last commit.')
     asked.list = now
   } catch (error) {
@@ -1137,6 +1159,7 @@ function commitVerdict(event, form) {
   }
   try {
     repo ??= openRepo(event.cwd ?? process.cwd())
+    if (repo.merging) lines.push(...MERGE)
     save(repo, 'asked.json', { ...asked, head: repo.head })
   } catch { /* after-commit.mjs then says NOT CHECKED */ }
   return lines
@@ -1221,7 +1244,7 @@ function analyse(call, tool) {
     const variable = exportedToGit(commands, source)
     if (variable) reasons.push(`\`${variable}\` is exported in a command that names git. Git would read it and could run a program or use another configuration.`)
     // In `$(case x in x) git push;; esac)` the first `)` is not the end.
-    if (namesGit && commands.filter(opensCase).length > commands.filter((c) => c.words[0].text === 'esac').length) {
+    if (namesGit && commands.filter((c) => opens('case', c.words)).length > commands.filter((c) => c.words[0].text === 'esac').length) {
       reasons.push('A `case` inside `$(...)` cannot be read, and the command names git. Run it in a call of its own.')
     }
     // Bash expands some variables and runs what is inside (`BASH_ENV`, `PS4`).
@@ -1293,7 +1316,7 @@ function main() {
     ask(lines, lines.join(' '))
   }
   if (verdict.gate === 'commit') {
-    const lines = commitVerdict(event, commitForm(verdict.args))
+    const lines = commitVerdict(event, verdict.args)
     ask(lines, `${lines[0]} Approve only if you have read the diff.`)
   }
   if (verdict.gate === 'pull' || verdict.gate === 'merge') {

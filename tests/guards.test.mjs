@@ -12,10 +12,10 @@
 // FILE_GUARD at it.
 
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -1301,7 +1301,78 @@ describe('the question about a push', PARALLEL, () => {
   }
 })
 
+describe('between [[ and ]] a # or a | belongs to the pattern', PARALLEL, () => {
+  denied(
+    '[[ $l =~ ^(#|$) ]] || git push origin "$l"',
+    'while read -r l; do [[ $l =~ ^(#|$) ]] || git push origin "$l"; done < branches',
+    'if [[ $l =~ (#|$) ]]; then git push; fi',
+    'if ! [[ $l =~ ^( #|$) ]]; then git push; fi',
+    'time [[ $l =~ ^(#|$) ]] || git push',
+    '[[ $l == @(#*|) ]] || git push origin "$l"',
+    '[[ -n $l && $l =~ ^(#|$) ]] || git push',
+    '[[ $l =~ ^(#|$) ]]; git push',
+    '[[ $l =~ ^(#|$) ]]&&git push',
+    '([[ $l =~ ^(#|$) ]]) || git push',
+    '[[ $l =~ ^(#|$) ]] | git push',
+    '[[ $l =~ ^(#|$) ]] && [[ $l =~ (#) ]] || git push',
+    // What runs inside a test, and what only looks like one.
+    '[[ -f <(git push) ]]',
+    '[[ $(git push) =~ ^(#|$) ]]',
+    '[[ a == "]]" ]] && git push',
+    'echo [[ | git push',
+    'echo [[ a | git push origin ]]',
+    "ssh host '[[ $l =~ ^(#|$) ]] || git push'",
+    'su -c \'[[ $l =~ ^(#|$) ]] || git push\' deploy',
+    '[[ x # ]]\ngit push',
+    "sh -c '[[ x; git push ]]'",
+    "bash -c '[[ $l =~ ^(#|$) ]] || git push'",
+    '[[ a | git push',
+  )
+  passes(
+    '[[ $l =~ ^(#|$) ]] || git log -1 "$l"',
+    'while read -r l; do [[ $l =~ ^(#|$) ]] || git log -1 "$l"; done < branches',
+    '[[ -n $a && $b == x ]] && git status',
+    '[[ $(git branch --show-current) =~ ^(main|master)$ ]] && echo no',
+    '[[ -d .git ]] && git status # look',
+    '[[ -d .git ]]&&git status',
+    '([[ -d .git ]])||git status',
+    '[[ $a < $b ]]; git status',
+    "ssh host '[[ $l =~ ^(#|$) ]] || git log -1'",
+    '(git status) # git push',
+  )
+})
+
 // --- Common commands that were denied ----------------------------------------
+
+describe('a heredoc with a quoted delimiter is code written in full', PARALLEL, () => {
+  passes(
+    "git status; python3 - <<'EOF'\nprint(1)\nEOF",
+    'git status; python3 - <<"EOF"\nprint(1)\nEOF',
+    "python3 - <<'EOF'\nimport json\nprint(json.load(open('x.json')))\nEOF\ngit diff --stat",
+    "git status && node - <<'EOF'\nconsole.log(`${1 + 1}`)\nEOF",
+    "git status; python3 - a b <<'EOF' | head\nimport subprocess, sys\nsubprocess.run(sys.argv[1:])\nEOF",
+    "git status; bash <<'EOF'\nnpm test\nEOF",
+  )
+  denied(
+    "git status; python3 - <<'EOF'\nimport os; os.system('git push')\nEOF",
+    "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['git', 'push'])\nEOF",
+    "git status; node - <<'EOF'\nrequire('child_process').execSync('git push')\nEOF",
+    "git status; bash <<'EOF'\ngit push\nEOF",
+    "git status; bash <<'EOF'\ngit status\nEOF",
+    "python3 - git push <<'EOF'\nimport subprocess, sys\nsubprocess.run(sys.argv[1:])\nEOF",
+    // Code that the shell can change, or that takes the text from elsewhere.
+    'git status; python3 - <<EOF\nprint(1)\nEOF',
+    'git status; python3 - <<EOF\nprint($X)\nEOF',
+    "X='git push' python3 - <<'EOF'\nimport os; os.system(os.environ['X'])\nEOF",
+    "git status; bash <<'EOF'\n$TOOL push\nEOF",
+    "export X='git push'; bash <<'EOF'\neval \"$X\"\nEOF",
+    "echo 'git push' | bash <<'EOF'\nls\nEOF",
+    "echo 'git push' > x; bash <<'EOF'\ncat x | sh\nEOF",
+    "git status; python3 - <<'A' <<'B'\nprint(1)\nA\nprint(2)\nB",
+    "git status; python3 - <<'A' <<B\nprint(1)\nA\n$X\nB",
+    "git status; python3 -i x.py <<'EOF'\nprint(1)\nEOF",
+  )
+})
 
 describe('code that is written in full is judged alone', PARALLEL, () => {
   passes(
@@ -1455,7 +1526,14 @@ describe('chains never reach the question', PARALLEL, () => {
 
 describe('file-guard', PARALLEL, () => {
   const edit = (tool, input, env) => hook(FILE_GUARD, { tool_name: tool, tool_input: input }, env)
-  const write = (path, env) => edit('Write', { file_path: path }, env)
+  const write = (path, env, cwd) => hook(FILE_GUARD, { tool_name: 'Write', tool_input: { file_path: path }, cwd }, env)
+  let count = 0
+  // A folder of its own, with the files that are given.
+  const folder = (files = {}) => {
+    const at = join(PROJECT, `g${count++}`); mkdirSync(at)
+    for (const [name, content] of Object.entries(files)) { mkdirSync(dirname(join(at, name)), { recursive: true }); writeFileSync(join(at, name), content) }
+    return at
+  }
 
   for (const path of [
     '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks/any.mjs', '.claude/protected-paths.txt',
@@ -1482,6 +1560,54 @@ describe('file-guard', PARALLEL, () => {
     symlinkSync(join(PROJECT, '.githooks'), join(PROJECT, 'innocent'))
     assertDenied(await write('innocent/pre-commit'), 'link')
   })
+  it('the real file behind a protected link is protected, and its neighbours are not', async () => {
+    const home = folder({ 'dotfiles/settings.json': '{}', 'dotfiles/gitconfig': '', '.claude/x': '', 'shared/a.sh': '', 'p/.claude/x': '', 'plugin/x.mjs': '' })
+    symlinkSync('../dotfiles/settings.json', join(home, '.claude/settings.json')); symlinkSync('dotfiles/gitconfig', join(home, '.gitconfig'))
+    symlinkSync('../../shared', join(home, 'p/.claude/hooks')); symlinkSync('plugin', join(home, 'plugin-link'))
+    const env = { HOME: home, CLAUDE_PROJECT_DIR: join(home, 'p'), CLAUDE_PLUGIN_ROOT: join(home, 'plugin-link') }
+    for (const path of ['.claude/settings.json', 'dotfiles/settings.json', 'dotfiles/gitconfig', 'shared/a.sh', 'shared/new.sh', 'plugin/x.mjs']) assertDenied(await write(join(home, path), env), path)
+    for (const path of ['dotfiles/vimrc', '.claude/notes.md', 'sharedx/a.sh', 'p/a']) assertPasses(await write(join(home, path), env), path)
+  })
+  it('a link to a protected file that does not exist yet', async () => {
+    const at = folder({ '.claude/x': '', 'a/b/x': '' }), env = { CLAUDE_PROJECT_DIR: at }
+    symlinkSync('.claude/settings.local.json', join(at, 'notes.json')); symlinkSync('notes.json', join(at, 'again.json'))
+    symlinkSync('.claude/hooks', join(at, 'scripts')); symlinkSync('new.json', join(at, 'fine.json'))
+    symlinkSync('a/b', join(at, 'deep')); symlinkSync('../../.claude/settings.json', join(at, 'a/b/up.json'))
+    for (const path of ['notes.json', 'again.json', 'scripts/x.sh', 'deep/up.json']) assertDenied(await write(path, env), path)
+    assertPasses(await write('fine.json', env), 'fine.json')
+  })
+  it('a link that turns in a circle is denied', async () => {
+    const at = folder(); symlinkSync('b', join(at, 'a')); symlinkSync('a', join(at, 'b'))
+    assert.equal((await write(join(at, 'a'))).status, 2)
+  })
+  it('a tilde is the home folder, and a relative path starts from the folder of the call', async () => {
+    const home = folder({ '.claude/x': '' }), at = folder({ 'web/.git/x': '', 'web/src/x': '' }), env = { HOME: home, CLAUDE_PROJECT_DIR: at }
+    assertDenied(await write('~/.claude/settings.json', env), 'tilde')
+    assertPasses(await write('~/notes.md', env), 'tilde')
+    assertDenied(await write('../../.claude/settings.json', env, join(at, 'web/src')), 'relative')
+    assertDenied(await write('.claude/settings.json', env), 'relative, without a folder')
+    assertPasses(await write('.claude/settings.json', env, join(at, 'web/src')), 'another project')
+  })
+  it('git hooks are protected also above the folder where Claude Code was started', async () => {
+    const at = folder({ '.husky/pre-commit': '', '.githooks/pre-commit': '', 'packages/web/x': '' }), env = { CLAUDE_PROJECT_DIR: join(at, 'packages/web') }
+    for (const path of ['.husky/pre-commit', '.githooks/pre-commit', 'packages/api/.husky/pre-push']) assertDenied(await write(join(at, path), env), path)
+    assertPasses(await write(join(at, 'husky/pre-commit'), env), 'husky')
+  })
+  it('a git folder with another name, and not the work next to it or inside it', async () => {
+    const at = folder(), git = (...args) => execFileSync('git', args, { cwd: at, stdio: 'ignore' })
+    git('init', '-q', '--bare', '.bare'); writeFileSync(join(at, '.git'), 'gitdir: ./.bare\n')
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.bare=false', '--work-tree=.', 'commit', '-q', '--allow-empty', '-m', '0')
+    git('worktree', 'add', '-q', '-b', 'one', 'one'); git('worktree', 'add', '-q', '-b', 'two', '.bare/two')
+    const env = { CLAUDE_PROJECT_DIR: join(at, 'one') }
+    for (const path of ['.bare/config', '.bare/hooks/pre-commit', '.bare/worktrees/one/two-gates/diff.json']) assertDenied(await write(join(at, path), env), path)
+    for (const path of ['one/src/x.ts', 'notes.md', '.bare/two/src/x.ts']) assertPasses(await write(join(at, path), env), path)
+  })
+  it('the git configuration of the user is protected, and not the rest of its folder', async () => {
+    const home = folder(), env = { HOME: home, XDG_CONFIG_HOME: '' }
+    for (const path of ['.gitconfig', '.config/git/config']) assertDenied(await write(join(home, path), env), path)
+    assertDenied(await write(join(home, 'xdg/git/config'), { HOME: home, XDG_CONFIG_HOME: join(home, 'xdg') }), 'XDG_CONFIG_HOME')
+    for (const path of ['.config/git/ignore', '.config/other/config', '.gitconfig.md']) assertPasses(await write(join(home, path), env), path)
+  })
   it('the plugin and the user settings are protected', async () => {
     const plugin = join(PROJECT, 'plugin-copy'), config = join(PROJECT, 'user-config')
     assertDenied(await write(join(plugin, 'scripts/git-guard.mjs'), { CLAUDE_PLUGIN_ROOT: plugin }), 'plugin')
@@ -1495,6 +1621,29 @@ describe('file-guard', PARALLEL, () => {
     assertDenied(await write('scripts/deploy.sh', env), 'listed file')
     assertDenied(await write('infra/a/b.tf', env), 'listed folder')
     assertPasses(await write('scripts/build.sh', env), 'not listed')
+  })
+  const listed = (...lines) => { const at = folder({ '.claude/protected-paths.txt': `${lines.join('\n')}\n`, 'app/[id]/page.tsx': '' }); return { at, env: { CLAUDE_PROJECT_DIR: at } } }
+  for (const line of ['infra', 'infra/', 'infra/**', './infra/', 'infra\r', '<project>/infra', '  infra  ']) {
+    it(`the line ${JSON.stringify(line)} protects the folder`, async () => {
+      const { at, env } = listed(line)
+      if (line.startsWith('<')) writeFileSync(join(at, '.claude/protected-paths.txt'), `${at}/infra\n`)
+      for (const path of ['infra', 'infra/main.tf', 'infra/a/b.tf']) assertDenied(await write(path, env), path)
+      for (const path of ['infrastructure/x', 'src/infra/x', 'x']) assertPasses(await write(path, env), path)
+    })
+  }
+  for (const line of ['migrations/*', '*.pem', 'src/**/*.sql', '**/x', 'k?y', '[ab].pem', '!infra/x', '~/x', 'infra # the servers', 'a\\b']) {
+    it(`the line ${line} is not understood: every edit is denied, and the message shows it`, async () => {
+      const result = await write('README.md', listed('scripts/deploy.sh', line).env)
+      assertDenied(result, line); assert.ok(result.stderr.includes(`\`${line}\``), result.stderr)
+    })
+  }
+  it('the line ** protects the whole project', async () => {
+    const { at, env } = listed('**')
+    assertDenied(await write('src/x', env), 'inside'); assertPasses(await write(`${at}-other/x`, env), 'outside')
+  })
+  it('a line with brackets that is the name of a file protects it', async () => {
+    const { env } = listed('app/[id]/page.tsx')
+    assertDenied(await write('app/[id]/page.tsx', env), 'listed'); assertPasses(await write('app/i/page.tsx', env), 'not listed')
   })
 })
 
@@ -1516,14 +1665,65 @@ describe('sabotage.sh', () => {
     }
   }
 
-  it('backs up, notices a change and restores byte for byte', async () => {
+  it('backs up and restores byte for byte', async () => {
     const file = join(PROJECT, 'target.txt')
     writeFileSync(file, 'original\n')
     assert.equal((await sabotage('backup', 'target.txt')).status, 0)
     writeFileSync(file, 'sabotaged\n')
-    assert.equal((await sabotage('compare', 'target.txt')).status, 1)
     assert.equal((await sabotage('restore', 'target.txt')).status, 0)
     assert.equal(readFileSync(file, 'utf8'), 'original\n')
+  })
+  it('there is no compare', async () => {
+    const s = setup('x\n'); await s.run('backup')
+    const { status, stderr } = await s.run('compare')
+    assert.equal(status, 64); assert.match(stderr, /unknown command: compare \(backup or restore\)/)
+  })
+  it('a restore keeps what it replaces, each time, and says where', async () => {
+    const s = setup('good\n'), saved = []
+    for (const work of ['a day of work\n', 'another day\n']) {
+      await s.run('backup'); s.write(work); chmodSync(s.file, 0o600)
+      const { status, stdout } = await s.run('restore')
+      assert.equal(status, 0); assert.equal(s.read(), 'good\n')
+      saved.push(stdout.match(/^restore: .* differed from the backup\. What it held is in (.*)$/m)?.[1])
+    }
+    assert.deepEqual(saved.map((file) => readFileSync(file, 'utf8')), ['a day of work\n', 'another day\n'])
+    assert.equal((statSync(dirname(saved[0])).mode & 0o777).toString(8), '700')
+  })
+  it('a restore that cannot keep what it replaces does not replace it', async () => {
+    const s = setup('good\n'); await s.run('backup'); s.write('a day of work\n')
+    writeFileSync(`${s.store}-replaced`, 'in the way')
+    assert.notEqual((await s.run('restore')).status, 0)
+    assert.equal(s.read(), 'a day of work\n'); assert.deepEqual(s.copies(), ['good\n'])
+  })
+  it('a restore of a file that did not change, or that is gone, keeps nothing', async () => {
+    const s = setup('good\n')
+    for (const change of [() => {}, () => rmSync(s.file)]) {
+      await s.run('backup'); change()
+      const { status, stdout } = await s.run('restore')
+      assert.deepEqual([status, stdout, s.read()], [0, `restore: ${s.name} is identical to the backup\n`, 'good\n'])
+    }
+  })
+  it('after a restore the date is new, so that make builds again', async () => {
+    const s = setup('good\n'); utimesSync(s.file, 1e9, 1e9); chmodSync(s.file, 0o750)
+    const start = Math.floor(Date.now() / 1000) * 1000
+    await s.run('backup'); s.write('broken\n'); await s.run('restore')
+    assert.ok(statSync(s.file).mtimeMs >= start); assert.equal((statSync(s.file).mode & 0o777).toString(8), '750')
+  })
+  it('from a subfolder, without the variables of Claude Code, the files of the gate are refused', async () => {
+    const at = join(PROJECT, 'mono'), copy = join(at, 'plugin/scripts')
+    mkdirSync(join(at, 'packages/web/.claude'), { recursive: true }); mkdirSync(join(at, '.claude')); mkdirSync(copy, { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: at })
+    for (const name of ['sabotage.sh', 'file-guard.mjs']) copyFileSync(join(PLUGIN, 'scripts', name), join(copy, name))
+    for (const path of ['.claude/settings.json', 'packages/web/.claude/settings.json', 'packages/web/x.js']) writeFileSync(join(at, path), '')
+    const backup = (path) => run('bash', ['-c', 'cd "$1" && unset CLAUDE_PROJECT_DIR CLAUDE_PLUGIN_ROOT && bash "$2" backup "$3"', '-', join(at, 'packages/web'), join(copy, 'sabotage.sh'), path], '', { TMPDIR: at })
+    for (const path of ['../../.claude/settings.json', join(at, '.claude/settings.json'), '.claude/settings.json', join(copy, 'file-guard.mjs')]) assert.equal((await backup(path)).status, 65, path)
+    assert.equal((await backup('x.js')).status, 0)
+  })
+  it('a refusal gives the reason of the file guard', async () => {
+    const at = join(PROJECT, 'bad-line'); mkdirSync(join(at, '.claude'), { recursive: true })
+    writeFileSync(join(at, '.claude/protected-paths.txt'), '*.pem\n'); writeFileSync(join(at, 'x'), '')
+    const { status, stderr } = await run('bash', [script, 'backup', 'x'], '', { TMPDIR: at, CLAUDE_PROJECT_DIR: at })
+    assert.equal(status, 65); assert.match(stderr, /`\*\.pem`/)
   })
   it('a restore uses the copy up: a second one fails and leaves later work alone', async () => {
     const s = setup('first\n')
@@ -1579,7 +1779,8 @@ describe('sabotage.sh', () => {
   })
   it('refuses to restore without a backup', async () => {
     copyFileSync(join(REPO, 'LICENSE'), join(PROJECT, 'other.txt'))
-    assert.equal((await sabotage('restore', 'other.txt')).status, 67)
+    const { status, stderr } = await sabotage('restore', 'other.txt')
+    assert.equal(status, 67); assert.ok(stderr.includes(` in ${join(PROJECT, 'two-gates-sabotage')}: `) && stderr.includes('TMPDIR'), stderr)
   })
 })
 
@@ -1599,7 +1800,7 @@ describe('the plugin is wired as the README says', () => {
       const text = readFileSync(join(PLUGIN, 'skills', skill, 'SKILL.md'), 'utf8')
       return [...text.matchAll(/^ *```bash\n([\s\S]*?)^ *```/gm)].flatMap((m) => m[1].split('\n').map((l) => l.trim()).filter(Boolean))
     })
-    assert.ok(commands.length >= 5, `only ${commands.length} commands found`)
+    assert.ok(commands.length >= 4, `only ${commands.length} commands found`)
     for (const command of commands) assertPasses(await shell(command.replaceAll('$out', 'x.diff')), command)
   })
 })

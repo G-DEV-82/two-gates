@@ -65,6 +65,7 @@ async function give(repo, out = repo.out, env) {
   assert.equal(result.status, 0, result.stderr)
   return result.stdout
 }
+const diffOf = (repo) => readFileSync(repo.out, 'utf8')
 const event = (command, cwd, more) => JSON.stringify({ tool_name: 'Bash', tool_use_id: 'call-1', cwd, tool_input: { command, ...more } })
 // What the person sees in the prompt, as lines.
 async function ask(repo, command = 'git commit -m x', { cwd = repo.dir, more, env } = {}) {
@@ -78,8 +79,8 @@ async function ask(repo, command = 'git commit -m x', { cwd = repo.dir, more, en
   return { lines, first: lines[0], text: lines.join('\n'), updatedInput }
 }
 // What the person sees after the commit. Empty when there is nothing to say.
-async function afterwards(repo, command = 'git commit -m x', more) {
-  const result = await node('after-commit.mjs', [], event(command, repo.dir, more), repo.dir)
+async function afterwards(repo, command = 'git commit -m x', hook_event_name = 'PostToolUse') {
+  const result = await node('after-commit.mjs', [], JSON.stringify({ ...JSON.parse(event(command, repo.dir)), hook_event_name }), repo.dir)
   assert.equal(result.status, 0, result.stderr)
   const text = result.stdout ? JSON.parse(result.stdout).systemMessage : ''
   for (const line of text.split('\n')) assert.ok(line.length <= 40, `too long for a phone: ${line}`)
@@ -100,7 +101,7 @@ describe('what the person sees before the yes', PARALLEL, () => {
     const repo = new Repo(); edit(repo); repo.write('c', 'new c\n')
     await give(repo); repo.write('a', 'other\n'); repo.write('z', 'z\n'); repo.stage('a', 'b', 'z')
     assert.deepEqual((await ask(repo)).lines, [
-      `Gate 2: DIFFERENT from diff ${repo.code()}.`, 'Recorded just now.', 'Changed after it (1):', '  a', 'Never in it (1):', '  z', 'Left out (1):', '  c',
+      `Gate 2: DIFFERENT from diff ${repo.code()}.`, 'Recorded just now.', 'Not as in it (1):', '  a', 'Never in it (1):', '  z', 'Left out (1):', '  c',
     ])
   })
   it('a part of the diff', async () => {
@@ -170,6 +171,7 @@ const listOf = (repo, from) => {
   const parts = execFileSync('git', ['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-abbrev', '--ignore-submodules=none', from, 'HEAD'], { cwd: repo.dir, env: ENV }).toString('latin1').split('\0')
   return parts.flatMap((part, i) => (i % 2 ? [`${parts[i - 1]}\t${part}`] : [])).sort()
 }
+const CLOSES_MERGE = ['Gate 2: NOT COMPARED.', 'This closes a merge. What it drops from', 'the other branch is in no diff.']
 // The guard answers, the real commit runs, and the two lists must be equal.
 async function check(repo, [command, args, stage], cwd = repo.dir) {
   let head
@@ -192,7 +194,8 @@ describe('the guard knows what the real commit will contain', PARALLEL, () => {
       it(`${form[0]}: ${what}`, async () => {
         const repo = new Repo(options); work(repo)
         const seen = await check(repo, form)
-        if (form[2]) assert.match(seen.text, same(repo)); else assert.match(seen.first, /SAME|PART/)
+        if (what === 'a merge in progress') assert.deepEqual(seen.lines, CLOSES_MERGE)
+        else if (form[2]) assert.match(seen.text, same(repo)); else assert.match(seen.first, /SAME|PART/)
       })
     }
   }
@@ -220,7 +223,9 @@ describe('the guard knows what the real commit will contain', PARALLEL, () => {
       assert.match((await ask(repo, `git commit -am x ${redirection}`)).text, same(repo))
     })
   }
-  for (const command of ["git commit -F msg.diff", "git commit -m 'a title' -m 'a body'", 'git commit --message=x --signoff', 'git commit -q -s -mnote', 'git commit --all --file=msg.diff', 'git commit --allow-empty -m x']) {
+  for (const command of ["git commit -F msg.diff", "git commit -m 'a title' -m 'a body'", 'git commit --message=x --signoff', 'git commit -q -s -mnote', 'git commit --all --file=msg.diff', 'git commit --allow-empty -m x',
+    'git commit -sm x', 'git commit -qm x', 'git commit -sam x', 'git commit -vasqm x', 'git commit -as -m x', 'git commit -v -m x', 'git commit --verbose -m x', 'git commit -S -m x', 'git commit -Skey -m x',
+    'git commit --gpg-sign -m x', 'git commit --gpg-sign=key -m x', 'git commit --no-gpg-sign -m x', "git commit -m x --trailer 'A: b'", "git commit -m x --trailer='A: b'", 'git commit -m --amend']) {
     it(`options that only touch the message: ${command}`, async () => {
       const repo = new Repo(); edit(repo)
       await give(repo); repo.stage()
@@ -240,14 +245,14 @@ describe('a difference is seen', PARALLEL, () => {
     assert.ok(text.includes(expected), text)
   })
   const later = (change) => (repo) => { change(repo); repo.stage() }
-  differs('a file changed after the diff', later((r) => r.write('a', 'other\n')), 'Changed after it (1):\n  a')
-  differs('the same with -am', (r) => r.write('a', 'other\n'), 'Changed after it (1):\n  a', edit, 'git commit -am x')
+  differs('a file changed after the diff', later((r) => r.write('a', 'other\n')), 'Not as in it (1):\n  a')
+  differs('the same with -am', (r) => r.write('a', 'other\n'), 'Not as in it (1):\n  a', edit, 'git commit -am x')
   differs('a file added after the diff', later((r) => r.write('z', 'z')), 'Never in it (1):\n  z')
   differs('an ignored file forced in', later((r) => r.git('add', '-f', '.env')), 'Never in it (1):\n  .env', (r) => { edit(r); r.write('.env', 'K=1\n') })
-  differs('only the mode', later((r) => chmodSync(r.path('a'), 0o755)), 'Changed after it (1):\n  a')
-  differs('one byte of a binary', later((r) => r.write('pic', Buffer.from([0, 255, 2]))), 'Changed after it (1):\n  pic', (r) => r.write('pic', Buffer.from([0, 255, 1])))
-  differs('another version was staged, and the file put back', (r) => { r.write('a', 'evil\n'); r.stage(); r.write('a', 'new a\n') }, 'Changed after it (1):\n  a')
-  differs('HEAD moved on the same file, so the commit would undo it', (r) => { r.write('a', 'theirs\n'); r.save('k', 'a'); r.write('a', 'new a\n'); r.stage() }, 'Changed after it (1):\n  a')
+  differs('only the mode', later((r) => chmodSync(r.path('a'), 0o755)), 'Not as in it (1):\n  a')
+  differs('one byte of a binary', later((r) => r.write('pic', Buffer.from([0, 255, 2]))), 'Not as in it (1):\n  pic', (r) => r.write('pic', Buffer.from([0, 255, 1])))
+  differs('another version was staged, and the file put back', (r) => { r.write('a', 'evil\n'); r.stage(); r.write('a', 'new a\n') }, 'Not as in it (1):\n  a')
+  differs('HEAD moved on the same file, so the commit would undo it', (r) => { r.write('a', 'theirs\n'); r.save('k', 'a'); r.write('a', 'new a\n'); r.stage() }, 'Not as in it (1):\n  a')
   it('HEAD moved on another file: still the same', async () => {
     const repo = new Repo(); edit(repo)
     await give(repo); repo.write('c', 'theirs\n'); repo.save('k', 'c'); repo.stage()
@@ -258,7 +263,23 @@ describe('a difference is seen', PARALLEL, () => {
     await give(repo); repo.stage('a')
     assert.match((await ask(repo)).text, /PART[^]*Left out \(1\):\n {2}b/)
     repo.save('1', 'a'); repo.stage()
+    assert.deepEqual((await ask(repo)).lines, [`Gate 2: PART of diff ${repo.code()}.`, '1 of 2 files, recorded just now.', 'Already committed (1):', '  a', `Is ${repo.code()} the diff you read?`])
+  })
+  it('committed, and then changed again: the recorded version is left out', async () => {
+    const repo = new Repo(); edit(repo)
+    await give(repo); repo.save('1', 'a'); repo.write('a', 'newer\n'); repo.save('2', 'a'); repo.stage()
     assert.match((await ask(repo)).text, /PART[^]*Left out \(1\):\n {2}a/)
+  })
+  it('a file staged in part is not as in the diff, and nobody changed it later', async () => {
+    const repo = new Repo(); repo.write('a', 'half\n'); repo.stage(); repo.write('a', 'whole\n')
+    await give(repo)
+    assert.deepEqual((await ask(repo)).lines, [`Gate 2: DIFFERENT from diff ${repo.code()}.`, 'Recorded just now.', 'Not as in it (1):', '  a'])
+  })
+  it('a record of an earlier version, without the commit it started from', async () => {
+    const repo = new Repo(); edit(repo); await give(repo); repo.stage('a')
+    const file = repo.path('.git/two-gates/diff.json'), { head, ...record } = JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, JSON.stringify(record))
+    assert.match((await ask(repo)).text, /PART[^]*Left out \(1\):\n {2}b/)
   })
   it('an edit in the same instant as `git add`', async () => {
     const repo = new Repo(); repo.git('config', 'core.trustctime', 'false')
@@ -266,7 +287,60 @@ describe('a difference is seen', PARALLEL, () => {
     const put = (text) => { repo.write('a', text); utimesSync(repo.path('a'), then, then) }
     put('AAAA'); repo.stage('a'); await give(repo)
     utimesSync(repo.path('.git/index'), then, then); put('BBBB')
-    assert.match((await ask(repo, 'git commit -am x')).text, /DIFFERENT[^]*Changed after it \(1\):\n {2}a/)
+    assert.match((await ask(repo, 'git commit -am x')).text, /DIFFERENT[^]*Not as in it \(1\):\n {2}a/)
+  })
+})
+
+// --- A commit that closes a merge ---------------------------------------------
+
+describe('a commit that closes a merge', PARALLEL, () => {
+  // The other branch changes `b`, and the conflict is solved with our side.
+  const dropped = () => {
+    const repo = new Repo()
+    repo.git('checkout', '-qb', 'o'); repo.write('b', 'their fix\n'); repo.save('o'); repo.git('checkout', '-q', 'main'); repo.write('b', 'ours\n'); repo.save('m')
+    spawnSync('git', ['merge', '-q', 'o'], { cwd: repo.dir, env: ENV })
+    repo.git('checkout', '--ours', 'b'); repo.stage()
+    return repo
+  }
+  const closed = (repo) => assert.equal(repo.git('log', '-1', '--format=%p').trim().split(' ').length, 2)
+  it('it drops the other branch, and no file changes', async () => {
+    const repo = dropped()
+    assert.match(await give(repo), /This closes a merge\. What it drops from the other branch is in no diff\.\n$/)
+    assert.deepEqual((await ask(repo)).lines, CLOSES_MERGE)
+    repo.git('commit', '-q', '-m', 'x'); closed(repo)
+    assert.equal(await afterwards(repo), '')
+  })
+  it('it drops the other branch, next to a recorded change', async () => {
+    const repo = dropped(); repo.write('a', 'new a\n')
+    await give(repo); repo.stage()
+    assert.deepEqual((await ask(repo)).lines, CLOSES_MERGE)
+  })
+  it('it is still checked after the commit', async () => {
+    const repo = dropped(); await ask(repo)
+    repo.write('late', '1'); repo.stage(); repo.git('commit', '-q', '-m', 'x'); closed(repo)
+    assert.equal(await afterwards(repo), 'Committed: NOT what you approved.\nChanged after your yes (1):\n  late')
+  })
+  it('in a form that is not compared before the yes', async () => {
+    const repo = dropped(), command = 'git commit -C HEAD'; await give(repo)
+    const { lines } = await ask(repo, command)
+    assert.deepEqual([lines[0], ...lines.slice(-2)], CLOSES_MERGE)
+    repo.git('commit', '-q', '-C', 'HEAD'); closed(repo)
+    assert.equal(await afterwards(repo, command), ['Committed: NOT COMPARED.', ...CLOSES_MERGE.slice(1)].join('\n'))
+  })
+  it('in a linked worktree, and not in the main one', async () => {
+    const main = dropped(); main.save('done')
+    main.git('worktree', 'add', '-q', '-b', 'side', `${main.dir}-wt`, 'HEAD~1')
+    const repo = Object.create(main, { dir: { value: `${main.dir}-wt` } })
+    repo.git('merge', '-q', '--no-commit', '--no-ff', 'o', '-X', 'ours')
+    assert.deepEqual((await ask(repo)).lines, CLOSES_MERGE)
+    edit(main); assert.doesNotMatch(await give(main), /merge/); main.stage()
+    assert.match((await ask(main)).text, same(main))
+  })
+  it('a merge commit that is amended closes nothing', async () => {
+    const repo = dropped(); repo.save('m2'); edit(repo); await give(repo); repo.stage()
+    assert.match((await ask(repo, 'git commit --amend --no-edit')).text, same(repo))
+    repo.git('commit', '-q', '--amend', '--no-edit')
+    assert.equal(await afterwards(repo, 'git commit --amend --no-edit'), '')
   })
 })
 
@@ -274,10 +348,11 @@ describe('a difference is seen', PARALLEL, () => {
 
 describe('when it cannot tell, it says NOT COMPARED', PARALLEL, () => {
   const ready = async () => { const repo = new Repo(); edit(repo); await give(repo); repo.stage(); return repo }
-  const unsure = ({ lines, text }) => { assert.equal(lines[0], 'Gate 2: NOT COMPARED.'); assert.doesNotMatch(text, /SAME|PART/) }
+  const unsure = ({ lines, text }, reason = lines[1]) => { assert.deepEqual(lines.slice(0, 2), ['Gate 2: NOT COMPARED.', reason]); assert.doesNotMatch(text, /SAME|PART/) }
   for (const command of [
     'git commit -m x a', 'git commit -m x -- a b', 'git commit -i -m x a', 'git commit --only -m x a', 'git commit -p -m x', 'git commit --interactive -m x',
     'git commit --pathspec-from-file=list -m x', 'git commit --fixup HEAD', 'git commit -C HEAD', 'git commit --dry-run', 'git commit --al -m x', 'git commit --a-new-option',
+    'git commit -Sm x', 'git commit -im x', 'git commit -som x', 'git commit -pm x', 'git commit -sma x', 'git commit -sm x a', 'git commit --trailer A=b a', 'git commit -', 'git commit --author=x -m x', 'git commit --reset-author --amend -m x',
   ]) it(command, async () => unsure(await ask(await ready(), command)))
   // The shell opens the file before git starts: with `>` a tracked file is
   // emptied, and `-a` commits it. So these are not asked at all.
@@ -294,25 +369,24 @@ describe('when it cannot tell, it says NOT COMPARED', PARALLEL, () => {
     const repo = new Repo()
     repo.git('checkout', '-qb', 'o'); repo.write('b', 'o\n'); repo.save('o'); repo.git('checkout', '-q', 'main'); repo.write('b', 'm\n'); repo.save('m')
     spawnSync('git', ['merge', '-q', 'o'], { cwd: repo.dir, env: ENV })
-    unsure(await ask(repo))
+    unsure(await ask(repo), 'There are unresolved conflicts.')
   })
   for (const [what, text] of [['broken', '{'], ['empty', '{}'], ['with another code', '{"code":"000000","at":1,"list":[]}']]) {
-    it(`a record that is ${what}`, async () => { const repo = await ready(); writeFileSync(repo.path('.git/two-gates/diff.json'), text); unsure(await ask(repo)) })
+    it(`a record that is ${what}`, async () => { const repo = await ready(); writeFileSync(repo.path('.git/two-gates/diff.json'), text); unsure(await ask(repo), 'The record of the diff is damaged.') })
   }
   it('-a with a submodule that git may leave out', async () => {
     const repo = new Repo(); moveSubmodule(repo); repo.git('config', 'diff.ignoreSubmodules', 'all'); edit(repo); await give(repo)
-    unsure(await ask(repo, 'git commit -am x'))
+    unsure(await ask(repo, 'git commit -am x'), 'A submodule may be left out.')
   })
   it('not a repository', async () => { const dir = join(ROOT, 'plain'); mkdirSync(dir); unsure(await ask({ dir })) })
   for (const name of ['GIT_DIR', 'GIT_INDEX_FILE', 'GIT_WORK_TREE']) {
-    it(`${name} in the environment`, async () => { const repo = await ready(); unsure(await ask(repo, undefined, { env: { [name]: repo.path(name === 'GIT_DIR' ? '.git' : 'x') } })) })
+    it(`${name} in the environment`, async () => { const repo = await ready(); unsure(await ask(repo, undefined, { env: { [name]: repo.path(name === 'GIT_DIR' ? '.git' : 'x') } }), 'A GIT_ variable names a repository.') })
   }
   it('no time left', async () => {
     const repo = await ready()
     repo.git('config', 'filter.slow.clean', 'sleep 20; cat'); repo.write('.gitattributes', 'a filter=slow\n'); repo.write('a', 'again\n')
     const start = Date.now(), seen = await ask(repo, 'git commit -am x')
-    unsure(seen)
-    assert.match(seen.text, /more than 5 seconds/)
+    unsure(seen, 'Git took more than 5 seconds.')
     assert.ok(Date.now() - start < 8000, 'the hook has 10 seconds')
   })
 })
@@ -329,6 +403,23 @@ describe('the comparison leaves the repository alone', PARALLEL, () => {
     const before = state()
     await give(repo); await ask(repo); await ask(repo, 'git commit -am x')
     assert.deepEqual(state(), before)
+  })
+  it('a split index that expires stays as it is', async () => {
+    const repo = new Repo(); repo.git('config', 'core.splitIndex', 'true'); repo.git('config', 'splitIndex.sharedIndexExpire', 'now')
+    repo.write('a', 'staged\n'); repo.stage('a')
+    const shared = () => readdirSync(repo.path('.git')).filter((name) => name.startsWith('sharedindex.')), [name, ...others] = shared()
+    assert.ok(name && !others.length, 'the index is not split: this test proves nothing')
+    utimesSync(repo.path(`.git/${name}`), 1e9, 1e9)
+    for (const n of [1, 2, 3, 4, 5, 6]) repo.write(`n${n}`, 'n') // enough of them for a new shared index
+    await give(repo); await ask(repo); await ask(repo, 'git commit -am x')
+    assert.deepEqual(shared(), [name])
+    assert.match(repo.status(), /^1 M\. .* a$/m)
+  })
+  it('a current folder that is a link into a subfolder', async () => {
+    const repo = new Repo(); edit(repo); await give(repo); repo.stage()
+    const box = join(ROOT, `box${count++}`), cwd = join(box, 'link'); mkdirSync(box); symlinkSync(repo.path('sub'), cwd)
+    assert.match((await ask(repo, undefined, { cwd })).text, same(repo))
+    assert.deepEqual(readdirSync(box), ['link'])
   })
   // Each program leaves a mark. `proof` shows that the mark appears when git
   // runs it, or the test would be green for the wrong reason.
@@ -388,9 +479,55 @@ describe('gate-diff', PARALLEL, () => {
     const one = repo.code(); repo.write('a', 'other\n'); await give(repo)
     assert.notEqual(repo.code(), one)
   })
+  // Attributes that hide a text: in the repository, or in a file of the user.
+  for (const [what, hide] of [
+    ['-diff', (r) => r.write('.gitattributes', 'a -diff\n')],
+    ['binary', (r) => r.write('.gitattributes', '* binary\n')],
+    ['a driver marked as binary', (r) => { r.git('config', 'diff.lock.binary', 'true'); r.write('.gitattributes', 'a diff=lock\n') }],
+    ['-diff in a subfolder', (r) => { r.write('sub/.gitattributes', '* -diff\n'); r.write('sub/x', 'new a\n') }],
+    ['-diff in the attributes of the user', (r) => { writeFileSync(`${r.dir}.attributes`, '* -diff\n'); r.git('config', 'core.attributesFile', `${r.dir}.attributes`) }],
+  ]) {
+    it(`shows the text of a file with ${what}`, async () => {
+      const repo = new Repo(); hide(repo); repo.stage(); repo.git('commit', '-q', '--allow-empty', '-m', 'h'); repo.write('a', 'new a\n')
+      if (what.includes('subfolder')) repo.write('sub/x', 'newer\n')
+      assert.match(repo.git('diff', '--binary', 'HEAD'), /^GIT binary patch$/m, 'git shows the text: this test proves nothing')
+      await give(repo)
+      assert.match(diffOf(repo), what.includes('subfolder') ? /^\+newer$/m : /^\+new a$/m)
+      assert.doesNotMatch(diffOf(repo), /GIT binary patch/)
+    })
+  }
+  it('shows a text as it enters the commit, after the filters and the line endings of the attributes', async () => {
+    const repo = new Repo(); repo.git('config', 'filter.up.clean', 'tr a-z A-Z'); repo.write('.gitattributes', '*.big filter=up\n*.txt text\n'); repo.save('f')
+    // Git takes a file that is older than the index from the working tree, if it knows of no filter.
+    for (const [name, content] of [['x.big', 'secret\n'], ['t.txt', 'one\r\n']]) { repo.write(name, content); utimesSync(repo.path(name), 1e9, 1e9) }
+    await give(repo)
+    assert.deepEqual(diffOf(repo).match(/^\+[^+\n][^\n]*/gm), ['+one', '+SECRET'])
+  })
+  it('prints what git warns about, and nothing else', async () => {
+    const repo = new Repo(); edit(repo)
+    assert.equal((await node('gate-diff.mjs', [repo.out], '', repo.dir)).stderr, '')
+    new Repo({}, repo.path('lib'))
+    repo.git('config', 'filter.gone.clean', 'no-such-program'); repo.write('.gitattributes', 'c filter=gone\n'); repo.write('c', 'plain\n')
+    const { status, stderr } = await node('gate-diff.mjs', [repo.out], '', repo.dir)
+    assert.equal(status, 0); assert.match(stderr, /embedded git repository: lib/); assert.match(stderr, /no-such-program/)
+  })
+  it('an error of git is printed once, and the reason of the plugin too', async () => {
+    const dir = join(ROOT, 'no-repo'); mkdirSync(dir)
+    const { status, stderr } = await node('gate-diff.mjs', ['x.diff'], '', dir)
+    assert.equal(status, 1); assert.equal(stderr.match(/not a git repository/g)?.length, 1); assert.match(stderr, /\ngate-diff: git failed\.\n$/)
+  })
+  it('a diff cut short has no code, and the next one replaces it', async () => {
+    const repo = new Repo(); edit(repo); await give(repo)
+    repo.write('a', `${'a line of the work\n'.repeat(50_000)}the last\n`)
+    const cut = spawnSync('bash', ['-c', 'ulimit -f 100; exec "$@"', '-', process.execPath, join(SCRIPTS, 'gate-diff.mjs'), repo.out], { cwd: repo.dir, env: ENV })
+    assert.equal(cut.status, 1)
+    assert.ok(statSync(repo.out).size > 50_000, 'nothing was written: this test proves nothing')
+    assert.match(diffOf(repo), /^Two Gates diff, INCOMPLETE *\n/); assert.equal(repo.code(), undefined)
+    await give(repo); assert.match(diffOf(repo), /^Two Gates diff [0-9a-f]{6}, 2 files\ndiff --git /); assert.match(diffOf(repo), /^\+the last$/m)
+  })
   it('refuses a file that would enter the next diff, and records nothing', async () => {
     const repo = new Repo(); edit(repo)
-    for (const out of ['report.txt', 'a', join('sub', 'y'), '.git/x']) {
+    for (const out of ['report.txt', '..review.txt', 'a', join('sub', 'y'), '.git/x']) {
       const result = await node('gate-diff.mjs', [out], '', repo.dir)
       assert.equal(result.status, 1, out)
       assert.match(result.stderr, /^gate-diff: .* is in the repository/)
@@ -461,24 +598,27 @@ describe('gate-diff', PARALLEL, () => {
   })
 })
 
-// Step 2 of the skill counts the entries of the diff and the changed files. Its
-// own commands run here, in the cases where it says that nothing is missing.
-describe('the count in the skill gate-diff', PARALLEL, () => {
-  const skill = readFileSync(join(SCRIPTS, '../skills/gate-diff/SKILL.md'), 'utf8')
-  const number = (repo, command) => Number(spawnSync('bash', ['-c', skill.match(command)[0].replace('$out', repo.out)], { cwd: repo.dir, env: ENV }).stdout)
-  for (const [what, work, entries, lines] of [
-    ['a file replaced by a link', (r) => { unlinkSync(r.path('a')); symlinkSync('b', r.path('a')) }, 2, 1],
-    ['a file added with `git add` and then deleted', (r) => { r.write('new', 'n'); r.stage(); unlinkSync(r.path('new')) }, 0, 1],
-    ['a change staged and then undone', (r) => { const old = readFileSync(r.path('a')); r.write('a', 'z'); r.stage(); r.write('a', old) }, 0, 1],
-    ['a submodule with changes inside', (r) => { r.git('submodule', 'add', '-q', new Repo().dir, 'mod'); r.save('s'); r.write('mod/a', 'z') }, 0, 1],
+// Step 2 of the skill looks for what the diff file cannot show. Its own command runs here.
+describe('step 2 of the skill gate-diff', PARALLEL, () => {
+  const [command] = readFileSync(join(SCRIPTS, '../skills/gate-diff/SKILL.md'), 'utf8').match(/^ *grep .*$/m)
+  const search = (repo) => spawnSync('bash', ['-c', command.replace('$out', repo.out)], { cwd: repo.dir, env: ENV }).stdout.toString()
+  for (const [what, name, work] of [
+    ['a binary', 'pic', (r) => r.write('pic', Buffer.from([0, 255, 1]))],
+    ['a binary that changes mode too', 'pic', (r) => { r.write('pic', Buffer.from([0, 1])); r.save('p'); r.write('pic', Buffer.from([0, 2])); chmodSync(r.path('pic'), 0o755) }],
+    ['a text hidden by the attributes in the git folder', 'b', (r) => r.write('.git/info/attributes', 'b -diff\n')],
+    ['a folder with its own git', 'lib', (r) => new Repo({}, r.path('lib'))],
+    ['a submodule that moved', 'mod', moveSubmodule],
   ]) {
-    it(what, async () => {
-      const repo = new Repo(); work(repo); await give(repo)
-      assert.deepEqual([number(repo, /^ *grep -c .*$/m), number(repo, /^ *git status .*$/m)], [entries, lines])
-      const said = skill.split('\n').find((line) => line.toLowerCase().includes(what))
-      assert.ok(said?.includes(`${entries} entries, ${lines} line`), `the skill does not say it: ${said}`)
+    it(`names ${what}`, async () => {
+      const repo = new Repo(); work(repo); edit(repo); await give(repo)
+      const found = search(repo)
+      assert.match(found, new RegExp(`^diff --git a/${name} b/${name}$`, 'm')); assert.match(found, /GIT binary patch|Subproject commit/)
     })
   }
+  it('finds nothing in a diff of texts', async () => {
+    const repo = new Repo(); edit(repo); repo.write('notes', 'GIT binary patch\nabout a Subproject commit\n'); await give(repo)
+    assert.equal(search(repo), '')
+  })
 })
 
 describe('the guard keeps commands away from the record', PARALLEL, () => {
@@ -493,10 +633,12 @@ describe('the guard keeps commands away from the record', PARALLEL, () => {
 
 // --- After the commit --------------------------------------------------------
 
-it('the hook after the commit is wired to every Bash command', () => {
-  const [entry, ...others] = JSON.parse(readFileSync(join(SCRIPTS, '../hooks/hooks.json'), 'utf8')).hooks.PostToolUse
-  assert.deepEqual([entry.matcher, entry.hooks[0].args, others], ['Bash', ['${CLAUDE_PLUGIN_ROOT}/scripts/after-commit.mjs'], []])
-})
+for (const name of ['PostToolUse', 'PostToolUseFailure']) {
+  it(`the hook after the commit is wired to every Bash command: ${name}`, () => {
+    const [entry, ...others] = JSON.parse(readFileSync(join(SCRIPTS, '../hooks/hooks.json'), 'utf8')).hooks[name] ?? []
+    assert.deepEqual([entry?.matcher, entry?.hooks[0].args, others], ['Bash', ['${CLAUDE_PLUGIN_ROOT}/scripts/after-commit.mjs'], []])
+  })
+}
 
 describe('after the commit', PARALLEL, () => {
   it('a pre-commit hook that rewrites a file is reported', async () => {
@@ -520,6 +662,50 @@ describe('after the commit', PARALLEL, () => {
   result('git commit -m x a b', ['-m', 'x', 'a', 'b'], () => {}, 'SAME as')
   result('git commit -m x a', ['-m', 'x', 'a'], () => {}, 'PART of')
   result('git commit -m x a c', ['-m', 'x', 'a', 'c'], (r) => r.write('c', 'later\n'), 'DIFFERENT from')
+  result('git commit --amend -m x a b', ['--amend', '-m', 'x', 'a', 'b'], () => {}, 'SAME as')
+  // HEAD moves in another terminal while the question is open.
+  const moved = (what, command, args, before, move, expected) => it(`HEAD moved ${what}`, async () => {
+    const repo = new Repo(); before(repo); await give(repo); repo.stage()
+    await ask(repo, command); move(repo); repo.git('commit', '-q', ...args)
+    assert.equal(await afterwards(repo, command), expected.replace('CODE', repo.code()))
+  })
+  const NOT = 'Committed: NOT what you approved.\n', two = (r) => { r.write('c', 'secret\n'); r.save('c'); r.write('a', '2\n') }
+  const one = (r) => r.write('a', '2\n'), back = (r) => r.git('reset', '-q', '--soft', 'HEAD~1')
+  const forward = (r) => { r.git('stash', '-q'); r.write('c', 'other\n'); r.save('other'); r.git('stash', 'pop', '-q', '--index') }
+  moved('back: the commit holds one more change', 'git commit -m x', ['-m', 'x'], two, back, `${NOT}Changed after your yes (1):\n  c`)
+  moved('back, with a form not compared', 'git commit -C HEAD', ['-C', 'HEAD'], two, back, 'Committed: DIFFERENT from diff CODE.\nRecorded just now.\nNever in it (1):\n  c')
+  moved('forward: the commit is the one approved', 'git commit -m x', ['-m', 'x'], one, forward, '')
+  moved('back, with --amend: another commit is replaced', 'git commit --amend --no-edit', ['--amend', '--no-edit'], two, back, `${NOT}It replaced another commit.`)
+  moved('forward, with --amend: another commit is replaced', 'git commit --amend --no-edit', ['--amend', '--no-edit'], one, forward, `${NOT}It replaced another commit.`)
+  moved('forward, with --amend in a form not compared', 'git commit --ame -C HEAD', ['--amend', '-C', 'HEAD'], one, forward, `${NOT}It replaced another commit.`)
+  it('the first commit is amended', async () => {
+    const repo = new Repo({ empty: true }); repo.write('a', '1'); repo.save('0'); repo.write('a', '2'); await give(repo); repo.stage()
+    const command = 'git commit --amend --no-edit'; await ask(repo, command); repo.git('commit', '-q', '--amend', '--no-edit')
+    assert.equal(await afterwards(repo, command), '')
+  })
+  describe('a call that failed', PARALLEL, () => {
+    const failed = (repo, command) => afterwards(repo, command, 'PostToolUseFailure')
+    it('it speaks if a commit was made, and it is not the one approved', async () => {
+      const repo = new Repo(); edit(repo); await give(repo); repo.stage(); await ask(repo)
+      repo.write('late', '1'); repo.stage(); repo.git('commit', '-q', '-m', 'x')
+      assert.equal(await failed(repo), `${NOT}Changed after your yes (1):\n  late`)
+    })
+    it('it speaks if a commit was made and cannot be checked', async () => {
+      const repo = new Repo(); edit(repo); await give(repo); await ask(repo, 'git commit -m x a')
+      repo.git('commit', '-q', '-m', 'x', 'a'); writeFileSync(repo.path('.git/two-gates/diff.json'), '{')
+      assert.equal(await failed(repo, 'git commit -m x a'), 'Committed: NOT CHECKED.\nThe record of the diff is damaged.')
+    })
+    it('it is silent if the commit is the one approved', async () => {
+      const repo = new Repo(); edit(repo); repo.stage(); await ask(repo); repo.git('commit', '-q', '-m', 'x')
+      assert.equal(await failed(repo), '')
+    })
+    it('it is silent if there is no commit: refused by a hook, no note, not a repository', async () => {
+      const repo = new Repo(); edit(repo); repo.stage(); assert.equal(await failed(repo), ''); await ask(repo)
+      repo.script('.git/hooks/pre-commit', 'exit 1'); assert.throws(() => repo.git('commit', '-q', '-m', 'x'))
+      assert.equal(await failed(repo), '')
+      const dir = join(ROOT, 'plain-failed'); mkdirSync(dir); assert.equal(await failed({ dir }), '')
+    })
+  })
   it('a form not compared, and no diff recorded', async () => {
     const repo = new Repo(); edit(repo); await ask(repo, 'git commit -m x a'); repo.git('commit', '-q', '-m', 'x', 'a')
     assert.equal(await afterwards(repo, 'git commit -m x a'), 'Committed: NO DIFF RECORDED.\nNothing was compared.\nThis commit changes 1 file:\n  a')
