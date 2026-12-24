@@ -8,7 +8,7 @@
     {
       "name": "two-gates",
       "source": "./",
-      "description": "Gate 1, the plan, is a convention. Gate 2, the diff, is a hook that asks before a plain git commit or git push and denies the other forms it recognises. The README lists its limits."
+      "description": "Gate 1, the plan, is a convention. Gate 2, the diff, is a hook that compares a plain git commit with the recorded diff and asks. It asks also before a plain push, a merge or a safe pull, and denies the other forms it recognises. The README lists its limits."
     }
   ]
 }

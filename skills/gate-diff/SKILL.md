@@ -8,7 +8,7 @@ allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/scripts/gate-diff.mjs" *) Bash(grep -
 
 # Gate diff
 
-The person approves this file, so whatever is missing from it enters the repository without being seen.
+This file is what gets reviewed, so whatever is missing from it enters the repository without being seen.
 
 Output file: `$out`. It must be ignored by git or outside the repository, or it would become part of the next diff. If it exists already, it must be empty or an earlier diff: the script refuses to replace anything else. Then choose another name, and leave that file as it is.
 
@@ -30,7 +30,7 @@ From the root of the repository, one command per call:
    ```bash
    wc -l -c $out
    ```
-4. Give the person the file and its code. Before the commit the prompt shows the code again, and they compare the two.
+4. Give the person the file and its code. Whoever reviews the diff, a person or another Claude, ends the verdict with that code. Before the commit the prompt shows a code again: the two must match.
 
 ## Rules
 

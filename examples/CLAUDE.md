@@ -13,7 +13,7 @@ A web shop API. TypeScript, PostgreSQL, tests with `node --test`.
 ## How we work
 
 - **Gate 1, the plan.** Before writing code, write the plan and wait for an explicit yes. The plan lists the files to touch, what must stay true, and the command that will prove each point.
-- **Gate 2, the diff.** When the code is done: `/two-gates:gate-diff`, `/two-gates:fresh-review`, `/two-gates:run-artifacts`. Then stop. Commit and push only after an explicit yes, one call each.
+- **Gate 2, the diff.** When the code is done: `/two-gates:gate-diff`, `/two-gates:fresh-review`, `/two-gates:run-artifacts`. Then stop. The review ends with the code of the diff, and the yes to the commit comes only if the prompt says SAME with that code. Commit and push only after an explicit yes, one call each.
 - **Critical work runs in two parts.** Part A measures and plans, with no code. Part B writes the code. Critical means payments, authentication, personal data, database migrations, CI, or anything hard to undo. When in doubt, it is critical.
 - **Start with the premises.** `/two-gates:premise-check <commit>`. If something differs, stop.
 - **A new check is born red.** Prove it with `/two-gates:sabotage`. If it stays green, rewrite it.

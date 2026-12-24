@@ -1293,7 +1293,7 @@ describe('the question about a push', PARALLEL, () => {
       assertAsks(result, input.command)
       const { permissionDecisionReason: reason, updatedInput } = decision(result)
       for (const text of [reason, updatedInput.description.replaceAll('\n', ' ')]) {
-        assert.equal(text, 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+        assert.equal(text, 'Gate 2: this sends commits to the remote. Approve only if the diff was reviewed.')
       }
       assert.deepEqual({ ...updatedInput, description: '' }, { ...input, description: '' })
       for (const line of updatedInput.description.split('\n')) assert.ok(line.length <= 40, `too long for a phone: ${line}`)
@@ -1802,5 +1802,15 @@ describe('the plugin is wired as the README says', () => {
     })
     assert.ok(commands.length >= 4, `only ${commands.length} commands found`)
     for (const command of commands) assertPasses(await shell(command.replaceAll('$out', 'x.diff')), command)
+  })
+  // The reviewer can be another Claude, not the person who says yes.
+  it('no text takes for granted that the person has read the diff', () => {
+    const files = ['.claude-plugin', 'agents', 'examples', 'hooks', 'scripts', 'skills'].flatMap((folder) =>
+      readdirSync(join(PLUGIN, folder), { recursive: true }).map((name) => join(folder, name)).filter((name) => statSync(join(PLUGIN, name)).isFile()))
+    for (const name of ['README.md', ...files]) {
+      // A sentence can go on in the next string of a list, or on the next line.
+      const text = readFileSync(join(PLUGIN, name), 'utf8').replace(/[\s'"`,*_/#]+/g, ' ')
+      assert.doesNotMatch(text, /\byou read\b|\bhave read the diff\b/i, name)
+    }
   })
 })

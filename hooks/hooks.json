@@ -1,5 +1,5 @@
 {
-  "description": "Gate 2: asks before a plain commit or push, denies every git command that is not on its allowlist, and protects the files that make up the gate. After a commit it checks that the commit is the one approved.",
+  "description": "Gate 2: compares a plain commit with the recorded diff and asks. Asks also before a plain push, a merge or a safe pull, denies any other git command it recognises that is not on its allowlist, and protects the files that make up the gate. After a commit it checks that the commit is the one approved.",
   "hooks": {
     "PreToolUse": [
       {

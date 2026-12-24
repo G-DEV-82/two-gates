@@ -20,6 +20,6 @@ Three files in the root of the repository, ignored by git: `PLAN_$run.md`, `REPO
    - **To decide**: open choices, without choosing for the person.
 3. **Diff.** Written by `/two-gates:gate-diff $run.diff`. If the part is A, there is no code: the diff is empty by design, and the report says so.
 
-Then show where the three files are and **stop**. No commit, no push, nothing staged. Gate 2 is opened by the person.
+Then show where the three files are, with the code of the diff, and **stop**. No commit, no push, nothing staged. Gate 2 is opened by the person.
 
 Part given: `$part`

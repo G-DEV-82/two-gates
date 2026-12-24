@@ -154,7 +154,7 @@ export function describe(title, record, now) {
       ...names(`Not as in it (${changed.length})`, changed), ...names(`Never in it (${never.length})`, never), ...rest,
     ]
   }
-  const ask = `Is ${code} the diff you read?`
+  const ask = `Is ${code} the diff that was reviewed?`
   if (absent.length) return [`${title}: PART of diff ${code}.`, `${now.length} of ${files(list.length)}, recorded ${age(record.at)}.`, ...rest, ask]
   return [`${title}: SAME as diff ${code}.`, `${files(now.length)}, recorded ${age(record.at)}.`, ask]
 }

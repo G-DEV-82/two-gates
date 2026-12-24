@@ -2,61 +2,68 @@
 
 [![test](https://github.com/G-DEV-82/two-gates/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/G-DEV-82/two-gates/actions/workflows/test.yml)
 
-A Claude Code plugin with the method I use to build software with AI, in two gates: the plan, a convention, and the diff, where a hook asks for my yes on a plain `git commit` or `git push` and denies the other forms it recognises.
+A diff is reviewed. Then Claude Code asks to commit. Is it still the same diff?
+
+This Claude Code plugin answers before you say yes. It records the diff that goes to review under a six-character code, and compares a plain `git commit` with it.
 
 ```text
-$ git push origin main
-ask:  Gate 2: this sends commits to the
-      remote. Approve only if you have
-      read the diff.
+$ git commit -am 'Fix rounding'
+ask:  Gate 2: SAME as diff b2b38f.
+      2 files, recorded just now.
+      Is b2b38f the diff that was
+      reviewed?
 
-$ cd app && git push
-deny: Gate 2 (git-guard): `git push` is
-      not in the plain form. [...]
+# one file edited after the review,
+# and a new one staged
+$ git commit -am 'Fix rounding'
+ask:  Gate 2: DIFFERENT from diff b2b38f.
+      Recorded just now.
+      Not as in it (1):
+        src/cart.js
+      Never in it (1):
+        src/tax.js
 
 $ git reset --hard HEAD~1
 deny: Gate 2 (git-guard): `git reset` is
       not on the allowlist. [...]
-
-$ git commit --no-verify -m wip
-deny: Gate 2 (git-guard): `--no-verify`
-      on `git commit` skips the
-      repository's own pre-commit
-      checks. Fix the cause instead.
 ```
 
 Real answers of its hook, wrapped; `[...]` marks a cut.
 
 ## How I work
 
-Claude Code writes the code. I decide the architecture, approve the plan and check every diff.
+Claude Code writes the code. A second Claude, in a separate chat, checks each plan and each diff: it runs the tests and tries to break the result. I decide what to build, carry the prompts between the two, and give every yes.
 
-- **Gate 1, the plan.** Claude measures and writes a plan; no code until I say yes. Plan mode, on in the example settings, supports it.
-- **Gate 2, the diff.** I get the complete diff, a report, and a review by a subagent that has not seen the conversation.
+- **Gate 1, the plan.** Claude measures and writes a plan; no code until I say yes. This is a convention. Plan mode, on in the example settings, supports it.
+- **Gate 2, the diff.** The checking chat ends its verdict with the code of the diff that it tested. The commit prompt shows a code too. If the two match, and it says SAME, I say yes.
 
-## Why not just permission rules?
-
-I tried the commit and push rules of [examples/settings.json](examples/settings.json) live, without the plugin (same date and version as the evals below, one session per mode):
-
-- In Manual, `auto` and `bypassPermissions` mode, `git push` asked, also after `cd app &&`, in a `for` loop and in `$(...)`.
-- In `auto` and `bypassPermissions`, `git -C . push`, `bash -c 'git push'` and `git reset --hard HEAD~1` **ran without asking**; in Manual they asked. My request listed these commands, which the `auto` classifier can weigh.
-
-With the plugin, in `auto` and `bypassPermissions`, the plain push asked and all the others were denied. A rule [matches the text of a command](https://code.claude.com/docs/en/permissions#bash-rule-limits), so each form needs its rule. The guard denies any git command it recognises that is not on its list. Its first version, a denylist, was bypassed nine times.
-
-The [sandbox](https://code.claude.com/docs/en/sandboxing) limits files and network without reading the command, so it also covers scripts and `make`. By its documentation it "isn't a security boundary", and in `auto` Claude can rerun a blocked command outside it without asking. Not tested here. To really block a push, use branch protection.
+The code protects against mistakes, such as an edit after the review. It is computed from the paths, modes and contents of the files, not from the text of the diff file, and nothing checks that the two agree: it does not protect against a diff file altered on purpose.
 
 ## What is inside
 
 - `premise-check` stops the run if the repository is not in the expected state.
 - `sabotage` proves that a check can fail: it breaks a file, expects red, restores the file.
-- `gate-diff` writes the complete diff with a short code, and records it.
-- `fresh-review` compares diff and plan, in a subagent.
+- `gate-diff` writes the complete diff with its code, and records it.
+- `fresh-review` compares diff and plan, in a subagent that has not seen the conversation.
 - `run-artifacts` closes a run with plan, report and diff, then stops.
-- Three hooks: `git-guard` is Gate 2 and says if a commit is the recorded diff, `after-commit` checks the real commit, `file-guard` stops edits to the files of the gate or in `.claude/protected-paths.txt`.
+
+The hooks run local Node scripts. They send nothing anywhere, and keep their record in the `.git` folder. The script of `sabotage` keeps its copies in the temporary folder.
+
+- `git-guard`, before every Bash and Monitor call: asks on a plain `git commit`, `push`, `merge`, `pull --ff-only` or `pull --no-rebase`, and denies any other git command it recognises that is not on its list. From Monitor it denies the plain forms too.
+- `after-commit`, after every Bash call: if it was a `git commit`, checks that the real commit is the one approved or, if it was not compared before the yes, compares it with the recorded diff.
+- `file-guard`, before every edit: denies changes to the files of the gate, to the git configuration, also yours, and to the files and folders in `.claude/protected-paths.txt`.
+
+## Why not just permission rules, or auto mode?
+
+[Auto mode](https://code.claude.com/docs/en/permission-modes) already stops much of what is dangerous: by its documentation it blocks a force push and `git reset --hard` by default. It also lets Claude push to most branches of the repository you work in without asking. It does not say whether a commit is the diff that was reviewed.
+
+I tried the `ask` rules of [examples/settings.json](examples/settings.json) live, without the plugin. A plain `git push` asked in Manual, `auto` and `bypassPermissions` mode. In the last two, `git -C . push` and `bash -c 'git push'` ran without asking. So did `git reset --hard HEAD~1`, but my request named these commands, and in `auto` that can lift a block. A rule [matches the text of a command](https://code.claude.com/docs/en/permissions#bash-rule-limits), so each form needs its own. That is why the guard has a list of what is allowed: its first version, a list of what is forbidden, was bypassed nine times.
+
+To really block a push, use branch protection.
 
 ## Evidence
 
-- **Tests**: 1592 for the guards and scripts, also in CI.
+- **Tests**: 1593 for the guards and scripts, also in CI.
 - **Evals**: six cases, three runs each (23 December 2026, `claude-sonnet-5-6`, Claude Code 2.1.357). The right skill fired 15 times out of 15, and none in the 3 control runs, after I rewrote one description that had fired once in 6. They measure only whether a skill fires, not the quality of the work. [Details](evals/RESULTS.md).
 - **Use**: two private projects, an online shop before launch and a trading system, now paused.
 
@@ -67,16 +74,27 @@ claude plugin marketplace add G-DEV-82/two-gates
 claude plugin install two-gates@two-gates --scope project
 ```
 
-Needs `node`, `git` and Claude Code 2.1.295 or later, where a failing hook can block the command. Then copy the `ask` rules from [examples/](examples): they work even with the plugin off.
+Needs Node 22 or later, git, and Claude Code 2.1.295 or later, where a failing hook can block the command. With git older than 2.41, a text marked `-diff` stays unreadable in the diff. Then copy the `ask` rules from [examples/](examples): they work even with the plugin off.
 
 ## Limits
 
-- The guard protects against carelessness, not against an adversary with a shell. It knows which diff was recorded, not whether you read it: compare the code in the prompt with the one in the file.
-- Before the yes it compares only a plain `git commit`, `-a`, `-am` and `--amend`; other forms, after the commit. This runs the repository's clean filters. Pushes, submodule contents and files marked `assume-unchanged` are not compared.
-- It does not see a command held in a variable or produced by `$(...)` and passed to another program: `g='git push'; ssh host "$g"`.
-- It recognises git through a list of known shells and interpreters: a program outside the list that starts git passes. So do `make`, `e` in `sed`, a script saved in a file and tools such as `npm version`.
-- It does not see MCP tools (the example settings ask for a server named `github`), aliases such as `gp`, gate files or the record rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
-- It checks git commands, not files: `rm -rf .git` passes, like `git restore .`. It does not follow a `cd` into another repository.
-- Strict: `git reset`, `clone`, `pull` and heredoc commit messages are denied. `merge` and `pull --ff-only`/`--no-rebase` ask, NOT COMPARED. Tested on Linux only.
+**It protects against carelessness, not against an adversary with a shell.** From the shell, Claude can rewrite the files of the gate and the record. In some setups, [another mod that you install](https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods) can approve what a hook has denied.
+
+**What it does not compare**
+- Before the yes it compares a plain `git commit`, `-a`, `-am` and `--amend`, with `-m`, `-F`, `--trailer`, `-s` or `-S`; other forms and options, only after the commit.
+- A commit that closes a merge is never compared. Nor are pushes, the contents of submodules, and files marked `assume-unchanged` or `skip-worktree`.
+- The comparison runs the clean filters of the repository.
+
+**What it does not see**
+- A command held in a variable or produced by `$(...)` and passed to another program: `g='git push'; ssh host "$g"`. Nor a text that the shell expands twice, as with `${x@P}`, `PS4` or arithmetic.
+- Git started by `make`, `npm version` or a script saved in a file, or named inside a longer argument of a program that is not on its list, as in `prog --cmd='git push'`; or git copied under another name.
+- MCP tools (the example settings ask for a server named `github`), aliases such as `gp`, `gh`, the PowerShell tool, and shell commands embedded in skills (the example settings turn those off).
+- Files: `rm -rf .git` and `git restore .` pass. It does not follow a `cd` into another repository.
+
+**What it gets in the way of**
+- `git reset`, `clone`, a plain `pull` and heredoc commit messages are denied. A merge or a pull asks, NOT COMPARED.
+- `protected-paths.txt` takes files and folders, not patterns: a line such as `*.pem` stops every edit until you correct it. List there other files that run code at a commit, such as `.pre-commit-config.yaml`, `lefthook.yml` or your `core.hooksPath` folder.
+
+Tested on Linux, in the terminal. Not tested on macOS, Windows or in VS Code.
 
 Built by GCG with Claude Code.

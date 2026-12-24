@@ -95,7 +95,7 @@ describe('what the person sees before the yes', PARALLEL, () => {
   it('the same diff', async () => {
     const repo = new Repo(); edit(repo)
     await give(repo); repo.stage()
-    assert.deepEqual((await ask(repo)).lines, [`Gate 2: SAME as diff ${repo.code()}.`, '2 files, recorded just now.', `Is ${repo.code()} the diff you read?`])
+    assert.deepEqual((await ask(repo)).lines, [`Gate 2: SAME as diff ${repo.code()}.`, '2 files, recorded just now.', `Is ${repo.code()} the diff that was reviewed?`])
   })
   it('a different diff, with the names', async () => {
     const repo = new Repo(); edit(repo); repo.write('c', 'new c\n')
@@ -107,7 +107,7 @@ describe('what the person sees before the yes', PARALLEL, () => {
   it('a part of the diff', async () => {
     const repo = new Repo(); edit(repo)
     await give(repo); repo.stage('a')
-    assert.deepEqual((await ask(repo)).lines, [`Gate 2: PART of diff ${repo.code()}.`, '1 of 2 files, recorded just now.', 'Left out (1):', '  b', `Is ${repo.code()} the diff you read?`])
+    assert.deepEqual((await ask(repo)).lines, [`Gate 2: PART of diff ${repo.code()}.`, '1 of 2 files, recorded just now.', 'Left out (1):', '  b', `Is ${repo.code()} the diff that was reviewed?`])
   })
   it('no diff recorded, and at most three names', async () => {
     const repo = new Repo()
@@ -263,7 +263,7 @@ describe('a difference is seen', PARALLEL, () => {
     await give(repo); repo.stage('a')
     assert.match((await ask(repo)).text, /PART[^]*Left out \(1\):\n {2}b/)
     repo.save('1', 'a'); repo.stage()
-    assert.deepEqual((await ask(repo)).lines, [`Gate 2: PART of diff ${repo.code()}.`, '1 of 2 files, recorded just now.', 'Already committed (1):', '  a', `Is ${repo.code()} the diff you read?`])
+    assert.deepEqual((await ask(repo)).lines, [`Gate 2: PART of diff ${repo.code()}.`, '1 of 2 files, recorded just now.', 'Already committed (1):', '  a', `Is ${repo.code()} the diff that was reviewed?`])
   })
   it('committed, and then changed again: the recorded version is left out', async () => {
     const repo = new Repo(); edit(repo)

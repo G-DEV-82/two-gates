@@ -1155,7 +1155,7 @@ function commitVerdict(event, args) {
     if (form.amend) lines.push('It replaces the last commit.')
     asked.list = now
   } catch (error) {
-    lines = ['Gate 2: NOT COMPARED.', ...(other ?? [why(error)]), 'It may differ from what you read.', 'You will see it after the commit.']
+    lines = ['Gate 2: NOT COMPARED.', ...(other ?? [why(error)]), 'It may differ from what was reviewed.', 'You will see it after the commit.']
   }
   try {
     repo ??= openRepo(event.cwd ?? process.cwd())
@@ -1312,16 +1312,16 @@ function main() {
   // the whole input: every other field is copied as it is.
   const ask = (lines, reason) => answer('ask', reason, { ...event.tool_input, description: lines.join('\n') })
   if (verdict.gate === 'push') {
-    const lines = ['Gate 2: this sends commits to the', 'remote. Approve only if you have', 'read the diff.']
+    const lines = ['Gate 2: this sends commits to the', 'remote. Approve only if the diff', 'was reviewed.']
     ask(lines, lines.join(' '))
   }
   if (verdict.gate === 'commit') {
     const lines = commitVerdict(event, verdict.args)
-    ask(lines, `${lines[0]} Approve only if you have read the diff.`)
+    ask(lines, `${lines[0]} Approve only if the diff was reviewed.`)
   }
   if (verdict.gate === 'pull' || verdict.gate === 'merge') {
     const lines = ['Gate 2: NOT COMPARED.', `This ${verdict.gate} brings in changes that no`, 'recorded diff covers.']
-    ask(lines, `${lines.join(' ')} Approve only if you have read them.`)
+    ask(lines, `${lines.join(' ')} Approve only if they were reviewed.`)
   }
   process.exit(0)
 }
