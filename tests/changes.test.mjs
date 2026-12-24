@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const SCRIPTS = process.env.SCRIPTS || fileURLToPath(new URL('../plugins/two-gates/scripts/', import.meta.url))
+const SCRIPTS = process.env.SCRIPTS || fileURLToPath(new URL('../scripts/', import.meta.url))
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'two-gates-changes-')))
 after(() => rmSync(ROOT, { recursive: true, force: true }))
 const PARALLEL = { concurrency: 6 }

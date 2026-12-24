@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "two-gates",
-      "source": "./plugins/two-gates",
+      "source": "./",
       "description": "Gate 1, the plan, is a convention. Gate 2, the diff, is a hook that asks before a plain git commit or git push and denies the other forms it recognises. The README lists its limits."
     }
   ]

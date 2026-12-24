@@ -20,7 +20,7 @@ import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url))
-const PLUGIN = join(REPO, 'plugins/two-gates')
+const PLUGIN = REPO
 const GIT_GUARD = process.env.GIT_GUARD || join(PLUGIN, 'scripts/git-guard.mjs')
 const FILE_GUARD = process.env.FILE_GUARD || join(PLUGIN, 'scripts/file-guard.mjs')
 
