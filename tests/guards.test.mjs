@@ -32,7 +32,8 @@ const PARALLEL = { concurrency: 8 }
 
 function run(file, args, input, env = {}) {
   return new Promise((done) => {
-    const child = execFile(file, args, { cwd: PROJECT, env: { ...process.env, CLAUDE_PROJECT_DIR: PROJECT, ...env } }, (error, stdout, stderr) => {
+    // The limit of the hook, in hooks.json. A run that is stopped has no exit code.
+    const child = execFile(file, args, { cwd: PROJECT, timeout: 10_000, env: { ...process.env, CLAUDE_PROJECT_DIR: PROJECT, ...env } }, (error, stdout, stderr) => {
       done({ status: error ? error.code : 0, stdout, stderr })
     })
     child.stdin.on('error', () => {}) // the child may exit before reading
@@ -1049,6 +1050,353 @@ describe('a folder called git', PARALLEL, () => {
   )
 })
 
+// --- The review of 24 December 2026 ------------------------------------------
+
+describe('a heredoc belongs to the command that opens it', PARALLEL, () => {
+  denied(
+    "ssh host 'bash -s' <<'EOF' | tee deploy.log\ncd . && git pull\nEOF",
+    "ssh host <<'EOF' && echo done\ngit push origin main\nEOF",
+    "docker exec -i app sh <<'EOF' | tail -5\ngit push\nEOF",
+    "bash <<'EOF' | tail -5\ngit push\nEOF",
+    "bash <<'EOF' 2>&1 | tee log\ngit commit -am x\nEOF",
+    "ssh host <<'EOF' > log.txt; echo done\ngit push\nEOF",
+    "ssh host <<'A'; cat <<'B'\ngit push\nA\nx\nB",
+    "{ ssh host; true; } <<'E'\ngit push\nE",
+    "cat <<'E' | ssh host\ngit push\nE",
+  )
+  passes(
+    "cat > notes.md <<'EOF' && ssh host uptime\nhow to git push\nEOF",
+    "cat <<'A'; ssh host <<'B'\ntext about git push\nA\nuptime\nB",
+    "cat <<'EOF' | tee notes.md\ntext about git push\nEOF",
+    "ssh host 'bash -s' <<'EOF' | tee deploy.log\ncd app && npm ci\nEOF",
+  )
+})
+
+describe('git after an escape inside a string', PARALLEL, () => {
+  denied(
+    "printf 'cd .\\ngit pull\\n' | ssh host",
+    "printf 'cd .\\ngit push\\n' | bash",
+    "printf 'x\\tgit-push' | sh",
+    'node -e \'require("child_process").execSync("npm -v\\ngit push")\'',
+    'node -e "require(\'child_process\').execSync(\'npm -v\\ngit push\')"',
+  )
+  passes("printf 'uptime\\ngithub\\n' | ssh host", "printf 'how to\\ngit push\\n'")
+})
+
+describe('sudo that starts a shell reads standard input', PARALLEL, () => {
+  denied(
+    "sudo -u deploy -i <<'EOF'\ngit pull\nEOF",
+    "sudo -iu deploy <<'EOF'\ngit pull\nEOF",
+    "echo 'git push' | sudo -s",
+    "sudo -Hiu deploy <<< 'git push'",
+    "echo 'git push' | sudo --login",
+    "echo 'git push' | doas -s",
+    "ssh host \"sudo -i <<'E'\ngit pull\nE\"",
+    'sudo -iu deploy git push',
+    // The value is in the same word.
+    'sudo -uorg git push',
+  )
+  passes(
+    'git status; sudo -iu deploy uptime',
+    'sudo -u deploy git status',
+    'echo x | sudo -S git status',
+    'git log | sudo -u deploy tee log.txt',
+  )
+})
+
+describe('the words given to a launcher', PARALLEL, () => {
+  denied(
+    "tmux new-session -d -P -F '#{pane_id}' 'git push'; sleep 1",
+    'ssh test "git push"',
+    'flock test git push',
+    'gcloud compute ssh vm --command="git pull"',
+    'gcloud compute ssh vm --command="cd app && git pull"',
+    'gcloud compute ssh vm --command "cd app && git pull"',
+    'su deploy --command="git pull"',
+    'npx --call="git push"',
+    'npx --call "cd x && git push"',
+    'npx x --eval=\'run("git push")\'',
+  )
+  passes(
+    'ssh test "git status"',
+    'gcloud compute ssh vm --command="cd app && git status"',
+    "watch 'grep git README.md'",
+    "tmux display -p '#S'; git status",
+    "ssh host \"cd app # don't stop\ngit status\"",
+    'cargo new --vcs=git app',
+    'glab mr create --title="git guard: a fix"',
+  )
+})
+
+describe('an interpreter with a version, uv and tsx', PARALLEL, () => {
+  denied(
+    "python3.12 - <<'EOF'\nimport subprocess\nsubprocess.run([\"git\", \"commit\", \"-am\", \"x\"])\nEOF",
+    "uv run - <<'EOF'\nimport subprocess\nsubprocess.run([\"git\", \"push\"])\nEOF",
+    "uv run --with rich - <<'EOF'\nimport os; os.system('git push')\nEOF",
+    "tsx <<'EOF'\nimport { execSync } from \"node:child_process\"\nexecSync(\"git push\")\nEOF",
+    "npx tsx <<'EOF'\nrun('git push')\nEOF",
+    "ts-node -e 'run(\"git push\")'",
+    "php8.3 -r 'system(\"git push\");'",
+    'docker exec box python3.12 -c \'import os; os.system("git push")\'',
+  )
+  passes(
+    'python3.12 scripts/x.py && git status',
+    'python3.12 -m pytest; git status',
+    'tsx scripts/x.ts && git diff --stat',
+    'tsx --test && git diff --stat',
+    'uv run pytest && git status',
+    'git diff | uv run x.py -',
+  )
+})
+
+describe('a script that is given a git command', PARALLEL, () => {
+  denied(
+    "printf '\"$@\"' > retry.sh; bash retry.sh git push origin main",
+    'bash retry.sh 3 git commit -m x',
+    'bash retry.sh "git push origin main"',
+    'bash retry.sh bash -c "cd x; git push"',
+    'python3 retry.py git push',
+  )
+  passes(
+    'bash retry.sh git status',
+    'bash retry.sh npm test; git status',
+    'node x.mjs --vcs git',
+    'python3 x.py docs/git-push.md',
+    'bash x.sh git@example.com:x.git main',
+    // These files are not scripts that run their arguments.
+    'python3 -m pytest tests/test_x.py -k "git" -q',
+    'node --test tests/x.test.mjs --test-name-pattern "git push is denied"',
+  )
+})
+
+// Each of these was read in one way by the guard and in another by bash.
+describe('the guard reads the text as bash does', PARALLEL, () => {
+  denied(
+    "v='main # note'; b=${v%% #*}; git push origin \"$b\"",
+    'echo a\r# ; git push',
+    'cat <<EOF\nx\nEO\\\nF\ngit push\nEOF',
+    "cat > doc.md <<'EOF'\n EOF\n'\nEOF\ngit push\necho '",
+    'flock l -c "echo it\\\'s; git push; echo it\\\'s"',
+    'x=1; ((y = 1 << b))\ngit push\nb',
+    'x="$(cat <<\'EOF\'\nit\'s\nEOF\n)"; git push; echo "a" # " # \' )"',
+    "bash <<< $'\\x67it push'",
+    'x="$(cat <<\'EOF\'\nit\'s\nEOF)"; git push; echo "\'"',
+    "cat <<-'EOF'\n  EOF\n'\n\tEOF\ngit push\necho '",
+    'x=$(\n# it\'s a )\ngit push\n)',
+    'echo "${x:-\'$(git push)\'}"',
+    '((echo a); (git push))',
+    'echo $${x; git push; echo }',
+  )
+  passes(
+    'b=${v##*/}; git status',
+    'git status; echo "${x:-" # "}" ${#x} $#',
+    '((n = 1 << 3)); git status',
+    'for ((i = 0; i < 1 << 2; i++)); do git status; done',
+    "cat <<-EOF\n\tit's text about git\n\tEOF\ngit status",
+    "x=$(\n# it's a list (all of them)\nls\n); git status",
+    "cat > x.sh <<EOF\na \\\n  b\nEOF\ngit status",
+  )
+})
+
+describe('standard input behind the name of a file', PARALLEL, () => {
+  denied(
+    "echo 'git push' | . /dev/stdin",
+    "source /dev/fd/3 3<<< 'git push'",
+    "bash /dev/fd/3 x.sh 3<<< 'git push'",
+    // The file is the value of an option.
+    "echo 'import os; os.system(\"git push\")' | python3 -W x.py",
+    "echo 'import os; os.system(\"git push\")' | python3 -X x.py",
+    "echo 'system(\"git push\");' | perl -I x.pl",
+    "echo 'system(\"git push\")' | ruby -I x.rb",
+    "echo '<?php system(\"git push\");' | php -c x.php",
+    "echo 'require(\"child_process\").execSync(\"git push\")' | node --title x.js",
+    // Python modules that run code.
+    "echo 'import os; os.system(\"git push\")' | python3 -m code",
+    "echo 'import os; os.system(\"git push\")' | python3 -m asyncio",
+    "python3 -m timeit -n1 -r1 'import os; os.system(\"git push\")'",
+  )
+  passes(
+    'git log | python3 -W ignore x.py',
+    'git log | perl -I lib x.pl',
+    'git log | php -c php.ini x.php',
+    'git log | node --title x y.js',
+    'git log | perl -W x.pl',
+    'git status; . ./env.sh',
+    "git status; python3 -m timeit '1 + 1'",
+    'git log | python3 -m json.tool',
+  )
+})
+
+describe('other commands that run an argument', PARALLEL, () => {
+  denied(
+    'awk \'BEGIN{c="git push"; c | getline}\'',
+    "compgen -C 'true; git push'",
+    "mapfile -c1 -C 'true; git push;:' a <<< x",
+    "readarray -tC 'true; git push;:' a <<< x",
+  )
+  passes(
+    'mapfile -t files < <(git diff --name-only)',
+    'readarray -t files < <(git ls-files)',
+    'compgen -c git',
+    "git log | awk '{while ((getline line < \"x\") > 0) n++}'",
+  )
+})
+
+describe('a variable of git that is exported later, and the upstream', PARALLEL, () => {
+  denied(
+    'GIT_DIR=/tmp/other/.git; export GIT_DIR; git diff',
+    'GIT_EXTERNAL_DIFF=\'sh -c "git push"\'; export GIT_EXTERNAL_DIFF; git diff',
+    'GIT_DIR=/tmp/other/.git; declare -x GIT_DIR; git diff',
+    'git fetch --set-upstream origin other',
+    'git fetch --set-up origin other',
+  )
+  passes('export PATH; git status', 'export GITHUB_TOKEN; git status', 'git fetch --shallow-since=2026-01-01 origin')
+})
+
+// --- What runs is what the question shows ------------------------------------
+
+describe('a comment in a command that asks is denied', PARALLEL, () => {
+  for (const command of [
+    'git push origin #42-hotfix', 'git push origin main # note', 'git commit -m x # note', 'git pull --ff-only # note', 'git merge main # note', '# note\ngit push',
+  ]) {
+    it(command.replace('\n', '\\n'), async () => {
+      const result = await shell(command)
+      assertDenied(result, command)
+      assert.match(result.stderr, /Remove the comment/)
+    })
+  }
+  asks("git push origin '#42-hotfix'", 'git push origin fix#42', 'git commit -m "fix #42"', "git commit -m x -m '# title'")
+})
+
+describe('a question that would show something else is denied', PARALLEL, () => {
+  denied(
+    'git push origin main\r#; git reset --hard',
+    'git push origin main\r',
+    'git push origin main <<< "${x:-" # "}"; git reset --hard HEAD~1',
+    "git push $'\\x65\\x76\\x69\\x6c' main",
+    "git push $'\\145vil' main",
+    "git merge $'\\u0065vil'",
+    "git commit -m $'x\\e[2Ky'",
+    // An abbreviation of `--message` takes the `--` as its value.
+    'git commit --mess -- --no-verify',
+    'git commit --mess -- -n',
+    'git commit --fil -- --no-verify',
+  )
+  asks("git commit -m $'feat: x\\n\\nIt\\'s a body.'", 'git commit --mess x', 'git commit --author "a <a@example.com>" -m x', 'git commit --amend')
+})
+
+describe('the question about a push', PARALLEL, () => {
+  for (const mode of ['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions']) {
+    it(`does not keep the description of Claude, in the permission mode ${mode}`, async () => {
+      const input = { command: 'git push origin main', description: 'Check the remote status', timeout: 5 }
+      const result = await hook(GIT_GUARD, { tool_name: 'Bash', permission_mode: mode, tool_input: input })
+      assertAsks(result, input.command)
+      const { permissionDecisionReason: reason, updatedInput } = decision(result)
+      for (const text of [reason, updatedInput.description.replaceAll('\n', ' ')]) {
+        assert.equal(text, 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+      }
+      assert.deepEqual({ ...updatedInput, description: '' }, { ...input, description: '' })
+      for (const line of updatedInput.description.split('\n')) assert.ok(line.length <= 40, `too long for a phone: ${line}`)
+    })
+  }
+})
+
+// --- Common commands that were denied ----------------------------------------
+
+describe('code that is written in full is judged alone', PARALLEL, () => {
+  passes(
+    'git diff --stat && node -e "console.log(1)"',
+    'node -p "1 + 1"; git status',
+    "git status; python3 -c 'print(1)'",
+    "git status; perl -pi -e 's/a/b/' x.txt",
+    'x=$(git rev-parse HEAD); node --eval="console.log(1)"',
+    "git status && bash -c 'npm test'",
+    "git status && bash -c 'cd x && git diff --stat'",
+    'git status; node -e \'require("child_process").execSync("npm test")\'',
+  )
+  denied(
+    'CMD=\'git push\'; bash -c "$CMD"',
+    'CMD=\'git push\'; node -e "run(\'$CMD\')"',
+    'git status; bash -c "$(cat x)"',
+    "git status; bash -c '$TOOL push'",
+    "git status; bash -c 'cd x && git push'",
+    "git status; bash -c 'echo \"$X\" | sh'",
+    'git status; python3 -c \'import os; os.system("git push")\'',
+    // All of the code, and the words after it.
+    "git status; perl -e 'print 1;' -e 'system(\"git push\")'",
+    'node -e \'require("child_process").spawnSync(process.argv[1], ["push"])\' git',
+    // From a pipe, or from a variable that the code reads.
+    "echo 'git push' | bash -c 'ssh host'",
+    "echo 'git push' | python3 -c 'import os, sys; os.system(sys.stdin.read())'",
+    "python3 -c 'import os, sys; os.system(sys.stdin.read())' <<< 'git push'",
+    "X='git push' node -e 'require(\"child_process\").execSync(process.env.X)'",
+    "export X='git push'; python3 -c 'import os; os.system(os.environ[\"X\"])'",
+    "GIT_EXTERNAL_DIFF=X bash -c 'git diff'",
+    "export GIT_EXTERNAL_DIFF=X; bash -c 'git diff'",
+  )
+})
+
+describe('a heredoc inside $(...) is text', PARALLEL, () => {
+  passes(
+    'gh pr create --title "x" --body "$(cat <<\'EOF\'\n## Summary\n- don\'t retry on 4xx\nEOF\n)"',
+    'gh pr create --title "x" --body "$(cat <<\'EOF\'\n1) how to `git push` :)\n"quoted\nEOF\n)"',
+    'gh pr create --body "$(cat <<\'EOF\'\ndon\'t\nEOF)"',
+    'body=$(cat <<EOF\nit\'s (one\nEOF\n); git status',
+  )
+  denied(
+    'gh pr create --body "$(cat <<\'EOF\'\ndon\'t\nEOF\n)" && git push',
+    'gh pr create --body "$(cat <<EOF\ndon\'t $(git push)\nEOF\n)"',
+    'gh pr create --body "$(cat <<\'EOF\'\ndon\'t\nEOF\ngit push)"',
+  )
+})
+
+describe('harmless words before a command that reads', PARALLEL, () => {
+  passes(
+    'GIT_PAGER=cat git log --oneline -5', 'PAGER=cat git diff', 'GIT_PAGER=cat PAGER=cat git show HEAD', 'cd x && PAGER=cat git branch -vv', 'PAGER=cat git stash list',
+    'git -C packages/api status', 'git -C ./packages/api log -1', 'git -C packages/api branch --show-current', 'git -C packages/api worktree list',
+    'git -c color.ui=false diff', 'git -c color.ui=always log -1', 'GIT_PAGER=cat git -C packages/api -c color.ui=false grep foo',
+  )
+  denied(
+    'GIT_PAGER=cat git push', 'GIT_PAGER="sh x" git log', 'GIT_PAGER=cat git add x', 'GIT_PAGER=cat git restore .', 'GIT_PAGER=cat git stash', 'PAGER=$X git log', 'PAGER=$(x)cat git log',
+    'GIT_DIR=/x GIT_PAGER=cat git log', 'GIT_PAGER=cat GIT_DIR=/x git log',
+    'git -C packages/api add x', 'git -C packages/api checkout main', 'git -C packages/api restore .', 'git -C packages/api fetch', 'git -C packages/api stash',
+    'git -C packages/api branch new', 'git -C packages/api worktree add /tmp/w', 'git -C packages/api push', 'git -C packages/api commit -m x',
+    'git -C packages/../../x status', 'git -C ~/other status', "git -C '' status", 'git -C $D status', 'git -C pack* status',
+    'git -c color.ui=false add x', 'git -c color.ui=false push', 'git -c color.ui=$X diff', 'git -c color.ui=false -c core.pager=x log', 'git -c color.uix=x diff', 'git -c',
+  )
+})
+
+describe('checks of a file, names of folders and patterns', PARALLEL, () => {
+  passes(
+    'git diff --name-only | xargs -n1 dirname | sort -u',
+    'git ls-files | xargs -d\'\\n\' basename -a',
+    'for f in $(git ls-files \'*.sh\'); do bash -n "$f"; done',
+    'for f in $(git ls-files \'*.mjs\'); do node --check "$f" || exit 1; done',
+    'git status; node -c "$f"',
+    'git grep -n foo -- src/*.ts',
+    "git grep foo -- *.ts 'docs/*.md'",
+  )
+  denied(
+    'git status; bash "$f"', 'git status; bash -x "$f"', 'git status; node "$f"', "git status; bash -n -c 'git push'",
+    'git grep -O foo -- src/*.ts', 'git grep {-O,x} foo -- *.ts', 'git grep $X -- *.ts',
+  )
+})
+
+describe('long commands are read within the time limit of the hook', PARALLEL, () => {
+  const execs = (n, end) => `find .${' -exec a'.repeat(n)} ${end}`
+  it('find with many -exec', async () => {
+    assertDenied(await shell(execs(400, 'git push \\;')), 'git push after 400 -exec')
+    assertPasses(await shell(execs(400, 'git status \\;')), 'git status after 400 -exec')
+  })
+  it('a git command in the middle of many -exec', async () => {
+    assertDenied(await shell(`find . -exec git push \\;${' -exec a \\;'.repeat(400)}`), 'the first -exec')
+  })
+  it('a long awk program', async () => {
+    assertPasses(await shell(`git status; awk '${'print '.repeat(100_000)}'`), 'awk')
+    assertDenied(await shell(`awk '${'print '.repeat(100_000)} | "git push"'`), 'awk with a pipe')
+  })
+})
+
 // --- When the guard does not understand --------------------------------------
 
 describe('what git-guard cannot read, it denies', PARALLEL, () => {
@@ -1057,9 +1405,21 @@ describe('what git-guard cannot read, it denies', PARALLEL, () => {
     ['empty input', ''],
     ['no command', { tool_name: 'Bash', tool_input: {} }],
     ['a command that is not text', { tool_name: 'Bash', tool_input: { command: 42 } }],
+    ['an empty object', {}],
+    ['null', 'null'],
+    ['a list', []],
+    ['no tool name', { tool_input: { command: 'ls' } }],
+    ['a tool name that is not text', { tool_name: 42, tool_input: { command: 'ls' } }],
   ]
   for (const [name, event] of broken) it(name, async () => assertDenied(await hook(GIT_GUARD, event), name))
   denied('git log "x', 'echo $(git log', 'echo `git log', "cat <<'EOF'\ngit log")
+  it('a folder that was deleted', async () => {
+    const script = 'mkdir gone && cd gone && rmdir ../gone && exec "$0" "$1"'
+    const event = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } })
+    const result = await run('bash', ['-c', script, process.execPath, GIT_GUARD], event, { CLAUDE_PROJECT_DIR: '' })
+    assertDenied(result, 'a deleted folder')
+    assert.match(result.stderr, /current folder/)
+  })
   it('more nested commands than it is willing to read', async () => {
     const many = Array.from({ length: 70 }, (_, i) => `echo $(echo ${i})`).join('; ')
     assertDenied(await shell(many), '70 nested commands')
