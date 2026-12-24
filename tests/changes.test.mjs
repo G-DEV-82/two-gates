@@ -280,21 +280,16 @@ describe('when it cannot tell, it says NOT COMPARED', PARALLEL, () => {
     'git commit --pathspec-from-file=list -m x', 'git commit --fixup HEAD', 'git commit -C HEAD', 'git commit --dry-run', 'git commit --al -m x', 'git commit --a-new-option',
   ]) it(command, async () => unsure(await ask(await ready(), command)))
   // The shell opens the file before git starts: with `>` a tracked file is
-  // emptied, and `-a` commits it.
-  const withLog = async () => { const repo = new Repo(); repo.write('log', 'old\n'); repo.save('log'); edit(repo); await give(repo); return repo }
+  // emptied, and `-a` commits it. So these are not asked at all.
   for (const redirection of ['> log', '>log', '>> log', '2> log', '2>>log', '>& log', '<> log', '> "$FILE"', '> /dev/null 2> log', '2>&1 > log']) {
-    it(`git commit -am x ${redirection}`, async () => {
-      const seen = await ask(await withLog(), `git commit -am x ${redirection}`)
-      unsure(seen)
-      assert.match(seen.text, /The shell writes a file before git runs\./)
+    it(`denied: git commit -am x ${redirection}`, async () => {
+      const repo = await ready(), command = `git commit -am x ${redirection}`
+      const result = await node('git-guard.mjs', [], event(command, repo.dir), repo.dir)
+      assert.equal(result.status, 2)
+      assert.match(result.stderr, /Remove the redirection/)
+      assert.ok(!existsSync(repo.path('.git/two-gates/asked.json')))
     })
   }
-  it('and the check after the commit names the file that the shell emptied', async () => {
-    const repo = await withLog(), command = 'git commit -q -am x > log'
-    await ask(repo, command)
-    execFileSync('bash', ['-c', command], { cwd: repo.dir, env: ENV })
-    assert.match(await afterwards(repo, command), /^Committed: DIFFERENT from diff [^]*Never in it \(1\):\n {2}log$/)
-  })
   it('a conflict', async () => {
     const repo = new Repo()
     repo.git('checkout', '-qb', 'o'); repo.write('b', 'o\n'); repo.save('o'); repo.git('checkout', '-q', 'main'); repo.write('b', 'm\n'); repo.save('m')
@@ -537,6 +532,16 @@ describe('after the commit', PARALLEL, () => {
     assert.match(await afterwards(repo), /^Committed: NOT CHECKED\.\n/)
     rmSync(repo.path('.git/two-gates'), { recursive: true })
     assert.match(await afterwards(repo), /^Committed: NOT CHECKED\.\n/)
+  })
+  it('it is silent after a pull or a merge, which are no commit of the person', async () => {
+    const repo = new Repo()
+    repo.git('checkout', '-qb', 'o'); repo.write('b', 'o\n'); repo.save('o'); repo.git('checkout', '-q', 'main'); repo.write('c', 'm\n'); repo.save('m')
+    repo.write('a', 'mine\n'); await give(repo); repo.stage(); await ask(repo); repo.save('mine') // leaves the note of a commit
+    const command = 'git merge --no-edit o', { lines } = await ask(repo, command)
+    assert.deepEqual(lines, ['Gate 2: NOT COMPARED.', 'This merge brings in changes that no', 'recorded diff covers.'])
+    repo.git('merge', '-q', '--no-edit', 'o')
+    assert.equal(repo.git('log', '-1', '--format=%p').trim().split(' ').length, 2)
+    for (const done of [command, 'git pull --ff-only', 'git pull --no-rebase origin main']) assert.equal(await afterwards(repo, done), '')
   })
   it('it is silent for any other command', async () => {
     const repo = new Repo()

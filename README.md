@@ -56,7 +56,7 @@ The [sandbox](https://code.claude.com/docs/en/sandboxing) limits files and netwo
 
 ## Evidence
 
-- **Tests**: 910 for the guards and scripts, also in CI.
+- **Tests**: 1186 for the guards and scripts, also in CI.
 - **Evals**: six cases, three runs each (23 December 2026, `claude-sonnet-5-6`, Claude Code 2.1.357). The right skill fired 15 times out of 15, and none in the 3 control runs, after I rewrote one description that had fired once in 6. They measure only whether a skill fires, not the quality of the work. [Details](plugins/two-gates/evals/RESULTS.md).
 - **Use**: two private projects, an online shop before launch and a trading system, now paused.
 
@@ -77,6 +77,6 @@ Needs `node`, `git` and Claude Code 2.1.295 or later, where a failing hook can b
 - It recognises git through a list of known shells and interpreters: a program outside the list that starts git passes. So do `make`, `e` in `sed`, a script saved in a file and tools such as `npm version`.
 - It does not see MCP tools (the example settings ask for a server named `github`), aliases such as `gp`, gate files or the record rewritten from the shell, PowerShell, `gh`, or shell commands embedded in skills (the example settings turn those off).
 - It checks git commands, not files: `rm -rf .git` passes, like `git restore .`. It does not follow a `cd` into another repository.
-- It is strict: `git merge`, `pull`, `reset`, `clone` and commit messages in a heredoc are denied. Tested on Linux only.
+- Strict: `git reset`, `clone`, `pull` and heredoc commit messages are denied. `merge` and `pull --ff-only`/`--no-rebase` ask, NOT COMPARED. Tested on Linux only.
 
 Built by GCG with Claude Code.

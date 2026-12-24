@@ -3,7 +3,7 @@
 // command (PreToolUse) and answers one of three things:
 //
 //   nothing  the command does not touch git, or it is on the allowlist
-//   ask      it is `git commit ...` or `git push ...`, written plainly and alone
+//   ask      it is `git commit`, `push`, `pull` or `merge`, written plainly and alone
 //   deny     it touches git in any other way
 //
 // WHY IT DENIES BY DEFAULT
@@ -24,7 +24,7 @@
 // "Limits" in the README.
 //
 // For a commit it also says whether what enters is the diff that `gate-diff`
-// recorded. See `changes.mjs`.
+// recorded. See `changes.mjs`. What a pull or a merge brings in is not compared.
 //
 // No dependencies, no network. It writes one note, `.git/two-gates/asked.json`,
 // for `after-commit.mjs`.
@@ -177,14 +177,21 @@ const WRAPPER_OPTIONS_WITH_VALUE = {
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!'])
 const LOOPS = new Set(['if', 'while', 'until', 'for', 'case', 'select'])
 const LOOP_ENDS = new Set(['done', 'fi', 'esac'])
+// What the shell takes before a `case`: `time -p case`, `coproc NAME case`.
+const NAMED = new Set(['coproc', 'function'])
+const BEFORE_CASE = new Set([...KEYWORDS, ...NAMED, 'time', '-p', '--'])
+function opensCase({ words }) {
+  const at = words.findIndex((w) => w.text === 'case')
+  return at !== -1 && words.slice(0, at).every((w, i) => BEFORE_CASE.has(w.text) || NAMED.has(words[i - 1]?.text))
+}
 
 // Commands that run text. If the text names git, it is denied, even when it is
 // harmless: a command built at run time cannot be read in advance.
 const EVALUATORS = new Set(['eval', 'source', '.', 'xargs', 'trap', 'alias'])
-// The exception for `xargs`: linters and formatters, which read the files they
-// are given and do not run their arguments. Only the bare name counts: `./eslint`
-// can be anything. Left out on purpose: pylint (`--init-hook` is code) and
-// actionlint (`-shellcheck` names a program).
+// What `xargs` can start, besides `TEXT_ONLY`: linters and formatters, which read
+// the files they are given and do not run their arguments. Only the bare name
+// counts: `./eslint` can be anything. Left out on purpose: pylint (`--init-hook`
+// is code) and actionlint (`-shellcheck` names a program).
 const LINTERS = new Set([
   'eslint', 'prettier', 'biome', 'stylelint', 'oxlint', 'markdownlint', 'ruff', 'black', 'isort', 'flake8',
   'gofmt', 'rustfmt', 'clang-format', 'shellcheck', 'shfmt',
@@ -195,7 +202,7 @@ const DATA_ADDRESS = /\bdata:/i
 // The options of xargs that are read to find the program. A closed list: in
 // `xargs -I eslint eslint` the first `eslint` is a value, and xargs replaces the
 // second. `{}` and `%` are in the name of no linter.
-const XARGS_OPTION = /^(-[0rtx]+|-[0rtx]*[nPLs]\d+|-I(\{\}|%)|--(null|no-run-if-empty|verbose|exit)|--max-(args|procs|lines|chars)=\d+)$/
+const XARGS_OPTION = /^(-[0rtx]+|-[0rtx]*[nPLs]\d+|-I(\{\}|%)|-d\\?[^]|--(null|no-run-if-empty|verbose|exit)|--max-(args|procs|lines|chars)=\d+)$/
 const XARGS_OPTION_WITH_VALUE = [[/^-[0rtx]*[nPLs]$/, /^\d+$/], [/^-I$/, /^(\{\}|%)$/], [/^-d$/, /^\\?[^]$/]]
 const SHELLS = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish']
 const INTERPRETERS = new Set([
@@ -275,9 +282,10 @@ const TEXT_ONLY = new Set([
 const GIT_ENVIRONMENT = /^(GIT_[A-Z0-9_]*|PAGER|EDITOR|VISUAL|BROWSER|MANPAGER|LESSOPEN|SSH_ASKPASS)$/
 
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
-// The word `git` in a text: alone, as a default value (`${x:-git}`), or as one
-// of its programs with a dash (`git-push`, but not the file `git-guard.mjs`).
-const NAMES_GIT = /(^|[^A-Za-z0-9_.-]|\$\{\w+:?-)git([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9_.-])git-[a-z][a-z-]*(?![A-Za-z0-9_./-])/i
+// The word `git` in a text: alone, as a default value (`${x:-git}`), glued to an
+// option (`env -Sgit push`), or as one of its programs with a dash (`git-push`,
+// but not the file `git-guard.mjs`).
+const NAMES_GIT = /((^|[^A-Za-z0-9_.-])(-[a-z]*S)?|\$\{\w+:?-)git([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9_.-])(-[a-z]*S)?git-[a-z][a-z-]*(?![A-Za-z0-9_./-])/i
 // In a path, `git/` followed by a name is a folder. Only the rule on interpreters
 // asks this. What is left may still name the program: `/opt/git/bin/git push`.
 const GIT_FOLDER = /(?<![A-Za-z0-9_.-])git\/(?=\.?[A-Za-z0-9_@])/gi
@@ -321,12 +329,23 @@ function closingQuote(src, from, quote) {
   return end
 }
 
+// Reads up to the backtick that closes another. The shell takes some backslashes
+// away before it runs what is inside, so both readings are judged.
+function readBackticks(src, i, inQuotes = false) {
+  const end = closingQuote(src, i, '`')
+  const inside = src.slice(i, end)
+  if (inside.endsWith('\\')) throw new Unreadable('there are backticks inside backticks')
+  return [[inside, inside.replace(inQuotes ? /\\([$\\"])/g : /\\([$\\])/g, '$1')], end + 1]
+}
+
 // Reads up to the parenthesis that closes a `$(`.
 function readBalanced(src, i) {
-  let depth = 1
+  let depth = 1, comment = false
   const start = i
   while (i < src.length) {
     const ch = src[i]
+    if (ch === '\n') comment = false
+    if (ch === '#' && /[\s;&|(]/.test(src[i - 1])) comment = true
     if (ch === '\\') { i += 2; continue }
     if (ch === "'") { i = closingQuote(src, i + 1, "'") + 1; continue }
     if (ch === '"') {
@@ -337,7 +356,10 @@ function readBalanced(src, i) {
       continue
     }
     if (ch === '(') depth++
-    if (ch === ')' && --depth === 0) return [src.slice(start, i), i + 1]
+    if (ch === ')' && --depth === 0) {
+      if (comment) throw new Unreadable('a comment inside `$(...)` contains a `)`')
+      return [src.slice(start, i), i + 1]
+    }
     i++
   }
   throw new Unreadable('a `(` is never closed')
@@ -438,8 +460,8 @@ function scan(src) {
           continue
         }
         if (src[j] === '`') {
-          const end = closingQuote(src, j + 1, '`')
-          nested.push(src.slice(j + 1, end)); expanded = true; j = end + 1
+          const [inside, next] = readBackticks(src, j + 1, true)
+          nested.push(...inside); expanded = true; j = next
           continue
         }
         if (src[j] === '$') expanded = true
@@ -456,8 +478,8 @@ function scan(src) {
       continue
     }
     if (ch === '`') {
-      const end = closingQuote(src, i + 1, '`')
-      nested.push(src.slice(i + 1, end)); open = true; expanded = true; i = end + 1
+      const [inside, next] = readBackticks(src, i + 1)
+      nested.push(...inside); open = true; expanded = true; i = next
       continue
     }
 
@@ -591,8 +613,8 @@ function scanTarget(src, i) {
       const [inside, next] = readBalanced(src, i + 2)
       nested.push(inside); i = next
     } else if (src[i] === '`') {
-      const end = closingQuote(src, i + 1, '`')
-      nested.push(src.slice(i + 1, end)); i = end + 1
+      const [inside, next] = readBackticks(src, i + 1)
+      nested.push(...inside); i = next
     } else if (src[i] === '\\') {
       text += src[i + 1] ?? ''; i += 2
     } else text += src[i++]
@@ -600,8 +622,13 @@ function scanTarget(src, i) {
   return { text, nested, end: i }
 }
 
-// What a `$(...)` runs. `$((1 << 2))` is arithmetic, not a command.
-const substituted = (inside) => (/^\(.*\)$/s.test(inside) && !NAMES_GIT.test(inside) ? substitutions(inside) : [inside])
+// What a `$(...)` runs. `$((1 << 2))` is arithmetic, not a command. It looks like
+// `$((a); (b))`, which is two commands.
+function substituted(inside) {
+  if (!/^\(.*\)$/s.test(inside) || NAMES_GIT.test(inside)) return [inside]
+  const arithmetic = readBalanced(inside, 1)[1] === inside.length
+  return [...(arithmetic ? [] : [inside]), ...substitutions(inside)]
+}
 
 // The commands inside `$(...)` and backticks in a piece of double-quoted text.
 function substitutions(src) {
@@ -613,8 +640,8 @@ function substitutions(src) {
       const [inside, next] = readBalanced(src, i + 2)
       found.push(inside); i = next
     } else if (src[i] === '`') {
-      const end = closingQuote(src, i + 1, '`')
-      found.push(src.slice(i + 1, end)); i = end + 1
+      const [inside, next] = readBackticks(src, i + 1, true)
+      found.push(...inside); i = next
     } else i++
   }
   return found
@@ -631,7 +658,7 @@ function judge(command, source, context, result) {
   const all = command.words.filter((w) => !w.redirect)
   const ownText = `${command.raw}\n${command.words.map((w) => w.text).join(' ')}\n${command.heredoc}`
   const segmentNamesGit = NAMES_GIT.test(ownText)
-  const sourceNamesGit = segmentNamesGit || context.inGitFolder || NAMES_GIT.test(source)
+  const sourceNamesGit = segmentNamesGit || context.namesGit
   // Text that names git reaches this command on standard input.
   const inputNamesGit = NAMES_GIT.test(command.input) || (command.fed && sourceNamesGit)
 
@@ -648,10 +675,11 @@ function judge(command, source, context, result) {
     k++
     const withValue = WRAPPER_OPTIONS_WITH_VALUE[name] ?? []
     while (k < all.length && all[k].text.startsWith('-')) {
-      const option = all[k++].text
+      const { text: option, expanded, bare } = all[k++]
       if (name === 'command' && /^-[vV]+$/.test(option)) return // `command -v git` only looks it up
-      if (name === 'env' && (/^-[A-Za-z]*S/.test(option) || isLong(option, '--split-string'))) {
-        if (segmentNamesGit) deny('`env -S` splits a string into a command, so the guard cannot read it. Write the git command directly.')
+      // An option written by the shell can be `-S` too.
+      if (name === 'env' && sourceNamesGit && (/^-[A-Za-z]*S/.test(option) || isLong(option, '--split-string') || expanded || shellRewrites(bare))) {
+        deny('`env -S` splits a string into a command that the guard cannot read, and the text names git. Write the command directly, without `-S`.')
         return
       }
       if (withValue.includes(option)) k++
@@ -665,7 +693,7 @@ function judge(command, source, context, result) {
   const args = rest.slice(1)
 
   if (isGit(head.text)) {
-    judgeGit({ rest, assigned, skipped, raw: command.raw, source, context, writes: command.words.some(writesFile) }, result)
+    judgeGit({ rest, assigned, skipped, raw: command.raw, source, context, written: command.words.find(writesFile) }, result)
     return
   }
   const program = dashed(head.text)
@@ -683,12 +711,11 @@ function judge(command, source, context, result) {
   }
 
   if (EVALUATORS.has(name)) {
-    // `source ./file` runs a file, `git ls-files | xargs wc -l` only reads, and so
-    // does a linter. Anything else is judged on the whole text.
+    // `source ./file` runs a file, `git ls-files | xargs wc -l` only reads.
+    // Anything else is judged on the whole text.
     const literalFile = (name === 'source' || name === '.') && args.length > 0 && !args[0].expanded
-    const reader = name === 'xargs' && TEXT_ONLY.has(baseName(firstWord(args.map((a) => a.text)) ?? ''))
-    const linter = name === 'xargs' && startsLinter(args) && !DATA_ADDRESS.test(source)
-    if (literalFile || reader || linter ? segmentNamesGit : sourceNamesGit) {
+    const reader = name === 'xargs' && startsReader(args, source)
+    if (literalFile || reader ? segmentNamesGit : sourceNamesGit) {
       deny(`\`${name}\` runs text that names git. A command built at run time cannot be checked in advance. Write the git command directly.`)
     }
     return
@@ -696,6 +723,8 @@ function judge(command, source, context, result) {
 
   if (INTERPRETERS.has(name)) {
     const words = args.map((a) => a.text)
+    // `node -v` prints a version. For other interpreters `-v` means other things.
+    if (head.text === 'node' && words.join(' ') === '-v' && !args[0].expanded) return
     if (sourceNamesGit && (runsCode(name, words) || !runsFile(name, words))) {
       const text = `${source}\n${ownText}`
       const code = namesProgram(text) ? null : writtenCode(name, args, command, text, context)
@@ -759,10 +788,11 @@ function judge(command, source, context, result) {
   })
 }
 
-// Whether `xargs` starts a linter. The reading stops at the first word that is
-// not a known option: that word must be the program, or `npx` and then the
-// program. Nothing up to there may be written by the shell.
-function startsLinter(args) {
+// Whether `xargs` starts a program that only reads, or a linter. The reading of
+// the options stops at the first word that is not a known one: that word must be
+// the program, or `npx` and then a linter. Nothing up to there may be written by
+// the shell.
+function startsReader(args, source) {
   let i = 0
   for (;;) {
     const [option, value] = [args[i]?.text ?? '', args[i + 1]?.text ?? '']
@@ -770,16 +800,19 @@ function startsLinter(args) {
     else if (XARGS_OPTION_WITH_VALUE.some(([name, form]) => name.test(option) && form.test(value))) i += 2
     else break
   }
-  if (args[i]?.text === 'npx') i++
-  return LINTERS.has(args[i]?.text) &&
+  const npx = args[i]?.text === 'npx'
+  if (npx) i++
+  const program = args[i]?.text ?? ''
+  return (LINTERS.has(program) ? !DATA_ADDRESS.test(source) : !npx && TEXT_ONLY.has(baseName(program))) &&
     args.slice(0, i + 1).every((a) => !a.expanded && !shellRewrites(a.bare.replace('{}', '')))
 }
 
-// For an interpreter in a command that names git only as a folder: what it runs,
-// if the command shows all of it. The answer is shell code, to be judged like any
-// other command; or '' if there is nothing more to read; or null, and then the
-// folder is no excuse. A path can be cut down to `git` (`${g%/*}`), or its slash
-// can become a space, so whatever is not in one of these forms stays denied.
+// For an interpreter in a command that names git only as a folder, or only outside
+// the `$(...)` it is in: what it runs, if the command shows all of it. The answer
+// is shell code, to be judged like any other command; or '' if there is nothing
+// more to read; or null, and then it is denied. A path can be cut down to `git`
+// (`${g%/*}`), or its slash can become a space, so whatever is not in one of
+// these forms stays denied.
 function writtenCode(name, args, command, text, context) {
   const shell = SHELLS.includes(name)
   // fish has another syntax.
@@ -837,7 +870,7 @@ function runsFile(name, words) {
   return words[0] === 'run' && noText.includes('run') // `bun run build`
 }
 
-function judgeGit({ rest, assigned, skipped, raw, source, context, writes }, result) {
+function judgeGit({ rest, assigned, skipped, raw, source, context, written }, result) {
   const { deny } = result
   const args = rest.slice(1)
 
@@ -879,7 +912,7 @@ function judgeGit({ rest, assigned, skipped, raw, source, context, writes }, res
     return
   }
 
-  if (name === 'commit' || name === 'push') {
+  if (Object.hasOwn(GATED, name)) {
     if (context.tool !== 'Bash') {
       deny(`\`git ${name}\` cannot run from ${context.tool}. Run it as one Bash call, so that you are asked about it.`)
       return
@@ -896,9 +929,13 @@ function judgeGit({ rest, assigned, skipped, raw, source, context, writes }, res
       deny(`${quote(runtime.text || '$(...)')} in \`git ${name}\` is rewritten by the shell, so the prompt would not show what really runs. Write the value in full, or put it in single quotes.`)
       return
     }
-    const problem = name === 'commit' ? commitProblem(values) : pushProblem(values)
+    if (written) {
+      deny(`Remove the redirection ${quote(`${written.redirect} ${written.text}`)} from \`git ${name}\`: the shell writes that file before git runs. Only \`2>&1\` and \`/dev/null\` are allowed.`)
+      return
+    }
+    const problem = GATED[name](values)
     if (problem) deny(problem)
-    else Object.assign(result, { gate: name, args: values, writes })
+    else Object.assign(result, { gate: name, args: values })
     return
   }
 
@@ -932,7 +969,7 @@ function judgeGit({ rest, assigned, skipped, raw, source, context, writes }, res
     return
   }
 
-  deny(`\`git ${name}\` is not on the allowlist. Allowed: reading (status, log, diff, show, ...), staging, new branches, and \`git commit\` or \`git push\` alone in one call, which ask for approval. If \`git ${name}\` is really needed, the person runs it in their own terminal.`)
+  deny(`\`git ${name}\` is not on the allowlist. Allowed: reading (status, log, diff, show, ...), staging, new branches, and \`git commit\`, \`push\`, \`merge\` or \`pull --ff-only\` alone in one call, which ask for approval. If \`git ${name}\` is really needed, the person runs it in their own terminal.`)
 }
 
 function insideProject(path) {
@@ -983,18 +1020,18 @@ function commitForm(args) {
   return form
 }
 
-// Whether a redirection can write a file. The shell opens it before git starts:
-// `git commit -am x > log` empties `log`, and `-a` then commits it. Reading, a
-// copy of another descriptor (`2>&1`) and `/dev/null` write nothing.
+// Whether a redirection can write a file, which is denied for the commands that
+// ask. The shell opens it before git starts: `git commit -am x > log` empties
+// `log`, and `-a` then commits it. Reading, a copy of another descriptor
+// (`2>&1`) and `/dev/null` write nothing.
 const writesFile = ({ redirect, text }) => Boolean(redirect) && !/^<+&?$/.test(redirect) &&
   text !== '/dev/null' && !(redirect.endsWith('&') && /^(\d+-?|-)$/.test(text))
 
 // What the person reads about a commit. Whatever goes wrong here ends in NOT
 // COMPARED, and the question is asked anyway.
-function commitVerdict(event, form, writes) {
+function commitVerdict(event, form) {
   const asked = { id: event.tool_use_id, head: null, list: null }
-  const other = !form ? ['Only a plain commit, -a, -am and', '--amend are compared before the yes.']
-    : writes ? ['The shell writes a file before git runs.'] : null
+  const other = form ? null : ['Only a plain commit, -a, -am and', '--amend are compared before the yes.']
   let repo, lines
   try {
     if (other) throw null
@@ -1025,6 +1062,29 @@ function pushProblem(args) {
   return null
 }
 
+// Pull and merge are allowed in a closed form: one option at most, then names.
+// A pull needs its option: without it, `pull.rebase` in the configuration makes
+// it a rebase.
+// Without a `/` or a `:`, a remote is not a path, an address or a transport.
+// `FETCH_HEAD` can hold more than one branch.
+const REMOTE = /^\w[\w.-]*$/
+const BRANCH = /^(?!.*\.\.|FETCH_HEAD$)\w[\w./@#-]*$/
+const closedForm = (name, forms) => `\`git ${name}\` is allowed only as \`git ${name} ${forms}\`, with plain names. If another form is really needed, the person runs it in their own terminal.`
+
+function pullProblem([option, ...names]) {
+  const plain = /^--(ff-only|no-rebase)$/.test(option) && names.length <= 2 && names.every((name, i) => [REMOTE, BRANCH][i].test(name))
+  return plain ? null : `Without \`--ff-only\` or \`--no-rebase\`, the configuration can turn \`git pull\` into a rebase, which rewrites local commits. ${closedForm('pull', '--ff-only [remote] [branch]` or `git pull --no-rebase [remote] [branch]')}`
+}
+
+function mergeProblem(args) {
+  const names = args.slice(args[0] === '-m' ? 2 : /^--(ff-only|no-ff|no-edit)$/.test(args[0]) ? 1 : 0)
+  const plain = names.length === 1 && BRANCH.test(names[0])
+  return plain ? null : closedForm('merge', '[--ff-only | --no-ff | --no-edit | -m <text>] <one branch>')
+}
+
+// The subcommands that ask the person, with what can be wrong in their arguments.
+const GATED = { commit: commitProblem, push: pushProblem, pull: pullProblem, merge: mergeProblem }
+
 // `export GIT_X=...; git diff` passes the variable to git from another command
 // of the same call. A plain `S=/tmp/x; git diff > $S/f` does not.
 function exportedToGit(commands, source) {
@@ -1049,13 +1109,14 @@ const MAX_SOURCES = 64
 function analyse(call, tool) {
   const reasons = []
   const result = { gate: null, more: [], shellCode: [], deny: (reason) => reasons.push(reason) }
-  // `inGitFolder` goes with the code of a shell whose command names git as a
-  // folder: that code is judged as if it named git too.
-  const queue = [{ source: call, inGitFolder: false }]
+  // `around` says that the text around a source names git. It goes with the code
+  // inside `$(...)` and backticks and with the code of a shell, which are then
+  // judged as if they named git too.
+  const queue = [{ source: call, around: false }]
   const seen = new Set()
   while (queue.length) {
-    const { source, inGitFolder } = queue.shift()
-    const key = `${inGitFolder} ${source}`
+    const { source, around } = queue.shift()
+    const key = `${around} ${source}`
     if (seen.has(key)) continue
     if (seen.size >= MAX_SOURCES) {
       reasons.push(`The command nests more than ${MAX_SOURCES} commands. What the guard does not read it does not approve. Split it into separate calls.`)
@@ -1063,16 +1124,22 @@ function analyse(call, tool) {
     }
     seen.add(key)
     const { commands, nested } = scan(source)
+    const namesGit = around || NAMES_GIT.test(source)
     const variable = exportedToGit(commands, source)
     if (variable) reasons.push(`\`${variable}\` is exported in a command that names git. Git would read it and could run a program or use another configuration.`)
+    // In `$(case x in x) git push;; esac)` the first `)` is not the end.
+    if (namesGit && commands.filter(opensCase).length > commands.filter((c) => c.words[0].text === 'esac').length) {
+      reasons.push('A `case` inside `$(...)` cannot be read, and the command names git. Run it in a call of its own.')
+    }
     // Bash expands some variables and runs what is inside (`BASH_ENV`, `PS4`).
     const assignsShellText = commands.some((c) => c.words.some((w) => ASSIGNMENT.test(w.text) && (/[$`]/.test(w.text) || NAMES_GIT.test(w.text))))
-    const context = { tool, root: source === call, commands: commands.length, nested: nested.length, inGitFolder, assignsShellText }
+    const context = { tool, root: source === call, commands: commands.length, nested: nested.length, namesGit, assignsShellText }
     for (const c of commands) judge(c, source, context, result)
-    queue.push(...[...nested, ...result.more.splice(0)].map((text) => ({ source: text, inGitFolder })))
-    queue.push(...result.shellCode.splice(0).map((text) => ({ source: text, inGitFolder: true })))
+    queue.push(...nested.map((text) => ({ source: text, around: namesGit })))
+    queue.push(...result.more.splice(0).map((text) => ({ source: text, around })))
+    queue.push(...result.shellCode.splice(0).map((text) => ({ source: text, around: true })))
   }
-  return { reasons, gate: result.gate, args: result.args, writes: result.writes }
+  return { reasons, gate: result.gate, args: result.args }
 }
 
 // --- Input and output --------------------------------------------------------
@@ -1118,12 +1185,17 @@ function main() {
     deny('Gate 2 (git-guard): the command names the folder of the record that the commit is compared with. Only the scripts of the plugin use it.')
   }
   if (verdict.gate === 'push') answer('ask', 'Gate 2: this sends commits to the remote. Approve only if you have read the diff.')
+  // An `ask` rule in the settings hides the reason of a hook but not the
+  // description of the call, so the text goes there. `updatedInput` replaces
+  // the whole input: every other field is copied as it is.
+  const ask = (lines, reason) => answer('ask', reason, { ...event.tool_input, description: lines.join('\n') })
   if (verdict.gate === 'commit') {
-    // An `ask` rule in the settings hides the reason of a hook but not the
-    // description of the call, so the text goes there. `updatedInput` replaces
-    // the whole input: every other field is copied as it is.
-    const lines = commitVerdict(event, commitForm(verdict.args), verdict.writes)
-    answer('ask', `${lines[0]} Approve only if you have read the diff.`, { ...event.tool_input, description: lines.join('\n') })
+    const lines = commitVerdict(event, commitForm(verdict.args))
+    ask(lines, `${lines[0]} Approve only if you have read the diff.`)
+  }
+  if (verdict.gate === 'pull' || verdict.gate === 'merge') {
+    const lines = ['Gate 2: NOT COMPARED.', `This ${verdict.gate} brings in changes that no`, 'recorded diff covers.']
+    ask(lines, `${lines.join(' ')} Approve only if you have read them.`)
   }
   process.exit(0)
 }

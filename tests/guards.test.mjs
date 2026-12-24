@@ -84,7 +84,89 @@ describe('a plain commit or push asks the person', PARALLEL, () => {
     'git push -u origin feature/x',
     'git push -n origin main',
     'git push origin main 2>&1',
+    'git push 2>&1',
+    'git push > /dev/null',
+    'git commit -F - <<< x',
   )
+})
+
+describe('a plain pull or merge asks the person', PARALLEL, () => {
+  asks(
+    'git pull --ff-only', 'git pull --no-rebase', 'git pull --ff-only origin', 'git pull --no-rebase origin feature/x',
+    'git pull --ff-only origin main', 'git pull --no-rebase origin main', 'git pull --ff-only origin main 2>&1', 'git pull --no-rebase > /dev/null',
+    'git merge main', 'git merge origin/main', 'git merge --ff-only main', 'git merge --no-ff feature/x-1.2', 'git merge --no-edit main',
+    'git merge -m x main', "git merge -m 'a title\n\nA body: --squash' main", 'git merge main 2>&1',
+  )
+  for (const mode of ['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions']) {
+    it(`in the permission mode ${mode}, saying that nothing was compared`, async () => {
+      for (const command of ['git pull --ff-only', 'git merge main']) {
+        const result = await hook(GIT_GUARD, { tool_name: 'Bash', permission_mode: mode, tool_input: { command, timeout: 5 } })
+        assertAsks(result, command)
+        const { permissionDecisionReason: reason, updatedInput } = decision(result)
+        for (const text of [reason, updatedInput.description.replaceAll('\n', ' ')]) {
+          assert.match(text, /^Gate 2: NOT COMPARED\. .* brings in changes that no recorded diff covers\./)
+        }
+        assert.deepEqual({ ...updatedInput, description: '' }, { command, timeout: 5, description: '' })
+        for (const line of updatedInput.description.split('\n')) assert.ok(line.length <= 40, `too long for a phone: ${line}`)
+      }
+    })
+  }
+})
+
+// `pull.rebase` or `branch.<name>.rebase` in the configuration is enough.
+describe('a pull that the configuration can turn into a rebase is denied', PARALLEL, () => {
+  for (const command of ['git pull', 'git pull origin', 'git pull origin main', 'git pull origin feature/x', 'git pull 2>&1', 'git pull "ext::sh -c id"', 'git pull --rebase']) {
+    it(command, async () => {
+      const result = await shell(command)
+      assertDenied(result, command)
+      if (!command.includes('ext::')) assert.match(result.stderr, /configuration .*rebase, which rewrites local commits.*`git pull --ff-only .*`git pull --no-rebase /)
+    })
+  }
+})
+
+describe('any other pull or merge is denied', PARALLEL, () => {
+  denied(
+    'git pull --rebase', 'git pull --rebase=false', 'git pull -r', 'git pull --no-verify', 'git pull --squash', 'git pull -s ours', 'git pull -X theirs',
+    "git pull --upload-pack='X' origin main", 'git pull --no-ff', 'git pull --all', 'git pull -q', 'git pull --ff-only --no-rebase', 'git pull --ff',
+    'git pull origin --ff-only', 'git pull --ff-only origin main other', 'git pull --ff-only --', 'git pull --ff-only -',
+    'git merge', 'git merge --abort', 'git merge --continue', 'git merge --quit', 'git merge --squash main', 'git merge --no-verify main',
+    'git merge -s ours main', 'git merge -X theirs main', 'git merge --no-commit main', 'git merge -F x main', 'git merge -mx main', 'git merge -m main',
+    'git merge main other', 'git merge -', 'git merge --no-ff --no-edit main', 'git merge main --no-ff', 'git merge -m x', 'git merge -m x a b',
+    // Abbreviations of options.
+    'git pull --reb', 'git pull --ff-onl', 'git merge --abo', 'git merge --no-verif main',
+    // An address, a path or a transport in the place of the remote.
+    'git pull --ff-only "ext::sh -c id"', "git pull --ff-only 'ext::sh -c id' main", 'git pull --ff-only ext::x main', 'git pull --ff-only https://example.com/x.git main',
+    'git pull --ff-only git@example.com:x.git main', 'git pull --ff-only ssh://example.com/x main', 'git pull --ff-only file:///tmp/x main', 'git pull --ff-only ../other main', 'git pull --ff-only . main',
+    'git pull --ff-only ./x main', 'git pull --ff-only /tmp/x main', 'git pull --ff-only ~/x main', 'git pull --ff-only folder/x main', 'git pull --ff-only /tmp/x',
+    // Refspecs, and names that are not one branch.
+    'git pull --ff-only origin main:main', 'git pull --ff-only origin +main', 'git pull --ff-only origin +main:main', 'git pull --ff-only origin :main', 'git pull --ff-only origin main..x',
+    'git merge main:x', 'git merge +main', 'git merge ../x', 'git merge main..x', 'git merge HEAD~1', 'git merge main^', "git merge ''",
+    // It can hold more than one branch.
+    'git merge FETCH_HEAD',
+    // Values written by the shell.
+    'git pull --ff-only $R main', 'git pull --ff-only origin $B', 'git pull --ff-only origin "$B"', 'git pull --ff-only origin $(echo main)', 'git pull --ff-only origin `echo main`', 'git pull --ff-only origin {a,b}',
+    'git pull --ff-only {--rebase,origin}', 'git merge $B', 'git merge "$(echo main)"', 'git merge -m "$M" main', 'git merge mai?',
+    // The forms that commit and push do not have either.
+    'cd x && git pull --ff-only', 'git pull --ff-only && npm test', 'git fetch; git merge main', 'git merge main | cat', 'echo $(git pull --ff-only)', '(git merge main)', 'git pull --ff-only &',
+    'git -C . pull --ff-only', 'git --no-pager merge main', 'git "pull" --ff-only', "git 'merge' main", 'sudo git pull --ff-only', '/usr/bin/git pull --ff-only', 'git-pull --ff-only', 'git-merge main',
+    'if true; then git pull --ff-only; fi', 'X=1 git merge main', "bash -c 'git pull --ff-only'", 'echo main | xargs git merge', 'find . -maxdepth 0 -exec git pull --ff-only \\;',
+    "git merge -m x main <<'E'\nx\nE",
+  )
+})
+
+describe('a commit, push, pull or merge that writes a file is denied', PARALLEL, () => {
+  for (const command of [
+    'git commit -m x > out.txt', 'git commit -am x 2> err.txt', 'git push > out.txt', 'git push origin main >> out.txt', 'git push 2>&1 > out.txt',
+    'git push > /dev/null 2> err.txt', 'git push >out.txt', 'git push > "$FILE"', 'git push >& out.txt', 'git push <> out.txt', 'git push > /dev/null/../x',
+    'git pull --ff-only > out.txt', 'git pull --no-rebase origin main 2> err.txt', 'git merge main > out.txt', 'git merge -m x main 2>> err.txt',
+  ]) {
+    it(command, async () => {
+      const result = await shell(command)
+      assertDenied(result, command)
+      assert.match(result.stderr, /Remove the redirection/)
+    })
+  }
+  denied('git push >| out.txt', 'git push &> out.txt', 'git merge main > "$(echo x)"')
 })
 
 describe('any other form of commit or push is denied', PARALLEL, () => {
@@ -124,7 +206,7 @@ describe('any other form of commit or push is denied', PARALLEL, () => {
 })
 
 describe('Monitor cannot commit or push', PARALLEL, () => {
-  for (const command of ['git push origin main', 'git commit -m x', 'while true; do git push; sleep 60; done']) {
+  for (const command of ['git push origin main', 'git commit -m x', 'git pull --ff-only', 'git merge main', 'while true; do git push; sleep 60; done']) {
     it(command, async () => assertDenied(await shell(command, 'Monitor'), command))
   }
   it('git status passes', async () => assertPasses(await shell('git status', 'Monitor'), 'git status'))
@@ -210,6 +292,24 @@ describe('wrappers and launchers', PARALLEL, () => {
     'env -u FOO git commit -m x',
     'env -C . git commit -m x',
     'env -S "git push origin main"',
+    'g=git; env -S "$g push"',
+    'g=git; env -vS "$g push"',
+    'g=git; env -u X -S "$g push"',
+    'g=git; env --split-s "$g push"',
+    'g=git; time env -S "$g push"',
+    "export g=git; env -S '${g} push'",
+    // `git` glued to the option.
+    'env -Sgit push',
+    'env -vSgit push',
+    'env -Sgit-push',
+    'echo $(env -Sgit push)',
+    "bash -c 'env -Sgit push'",
+    "echo 'env -Sgit push' | sh",
+    // The shell writes the option.
+    "x=; env -${x}S'git push'",
+    "env -{S,x}'git push'",
+    'y=push; env -${x}i git-$y',
+    'y=push; env -S "git-$y"',
     'sudo -u dev git push origin main',
     'timeout 5 git push origin main',
     'timeout 5 bash -c "cd x; git push"',
@@ -296,6 +396,78 @@ describe('a command built at run time', PARALLEL, () => {
   )
 })
 
+describe('code inside a substitution is judged like the rest', PARALLEL, () => {
+  denied(
+    'g=git; echo $($g push)',
+    'g=git; echo `$g push`',
+    'g=git; x="$($g push)"',
+    'g=git; echo $(eval "$g push")',
+    'g=git; echo $(echo $($g push))',
+    'g=git; echo $(env $g push)',
+    'g=git; echo "`$g push`"',
+    'g=git; echo "$(echo "$($g push)")"',
+    'g=git; echo "$(echo `$g push`)"',
+    'g=git; echo `echo $($g push)`',
+    'g=git; echo > "$($g push)"',
+    'g=git; echo ${x:-$($g push)}',
+    'g=git; cat <<E\n$($g push)\nE',
+    'g=git; echo $(for i in 1; do $g push; done)',
+    'g=git; echo $(true && $g push)',
+    'g=git; echo $(find . -maxdepth 0 -exec $g push \\;)',
+    'g=git; echo $(echo push | xargs $g)',
+    'g=git; echo $(bash -c "$g push")',
+    "export g=git; echo $(bash -c '$g push')",
+    'export g=git; echo $(python3 -c \'import os; os.system(os.environ["g"] + " push")\')',
+    "echo 'git push' | echo $(bash)",
+    // This is not arithmetic.
+    'g=git; echo $((echo a); ($g push))',
+    // The shell reads the backslashes inside backticks before the command.
+    'g=git; echo `\\$g push`',
+    'g=git; echo "`\\$g push`"',
+    'x="`\\"git\\" push`"',
+    'g=git; echo `echo \\`$g push\\``',
+    'g=git; echo `echo \\`$g push\\`` x\\`',
+    'echo `echo \\`git push\\`` x\\`',
+    // The first `)` is not the end.
+    'echo $(case x in x) git push;; esac)',
+    'g=git; echo $(case x in x) $g push;; esac)',
+    'g=git; echo $(if true; then case x in x) $g push;; esac; fi)',
+    'g=git; echo $(case a in (a) :;; esac; case x in x) $g push;; esac)',
+    'echo $(time case x in x) git push;; esac)',
+    'echo $(time -p case x in x) git push;; esac)',
+    'echo $(time -p -- case x in x) git push;; esac)',
+    'echo $(! time ! case x in x) git push;; esac)',
+    'echo $(coproc case x in x) git push;; esac; wait)',
+    'echo $(coproc P case x in x) git push;; esac; wait)',
+    'echo $(function f case x in x) git push;; esac; f)',
+    'x="$(time case x in x) git push;; esac)"',
+    'g=git; echo $(for i in 1; do time case x in x) $g push;; esac; done)',
+    'g=git; echo $(env -S"$g push")',
+    'g=git; echo $(env --split-string="$g push")',
+    'x="$(true # 1) first\ngit push\n)"',
+  )
+  passes(
+    'git log --since="$(node -p 1)"',
+    'git log --author="$(whoami)"',
+    'git diff $(git merge-base main HEAD)',
+    'x=$(date); git status; echo $x',
+    'git log --since="$(date -d yesterday +%F)" | head -3',
+    'git show "$(git log --format=%h | head -1 | cut -c1-7)"',
+    'git show "v$(node -p "require(\'./package.json\').version")"',
+    'git diff `git merge-base main HEAD`',
+    'git status; echo $(((1 + 2) * (3 + 4)))',
+    "git status; x=`ps | awk '{print \\$1}'`",
+    'git status; x=$(case $y in (a) echo 1;; esac)',
+    'arch=$(case $(uname -m) in x86_64) echo amd64;; *) echo arm64;; esac)',
+    'git status; case $y in a) echo 1;; esac',
+    'git status; time -p case $y in a) echo 1;; esac',
+    'git status; echo $(time grep case x)',
+    'x=$(\n  # all of them (sorted)\n  ls\n)',
+    'cd "$(git rev-parse --show-toplevel)" && bash scripts/x.sh',
+    'git diff $(bash scripts/base.sh)',
+  )
+})
+
 // --- Shell keywords, and assignments after a wrapper -------------------------
 
 describe('shell keywords do not hide git', PARALLEL, () => {
@@ -360,8 +532,8 @@ describe('git in another repository', PARALLEL, () => {
 
 describe('subcommands that are not on the allowlist', PARALLEL, () => {
   denied(
-    'git merge main', 'git rebase -i HEAD~3', 'git cherry-pick abc123', 'git revert HEAD', 'git am x.patch',
-    'git pull', 'git reset --hard HEAD~1', 'git clean -fd', 'git rm --cached x', 'git init', 'git submodule update',
+    'git rebase -i HEAD~3', 'git cherry-pick abc123', 'git revert HEAD', 'git am x.patch',
+    'git reset --hard HEAD~1', 'git clean -fd', 'git rm --cached x', 'git init', 'git submodule update',
     'git commit-tree abc -m x', 'git write-tree', 'git update-ref HEAD abc', 'git fast-import < dump',
     'git filter-branch --all', 'git http-push origin main', 'git bisect run make', 'git notes add -m x',
   )
@@ -405,7 +577,8 @@ describe('no noise outside git', PARALLEL, () => {
   passes(
     'npm test', 'ls -la', 'node scripts/build.mjs', 'echo "plain text"', 'echo "how to git push"', 'grep -rn "git commit" docs',
     'wc -l <<< "hello"', "cat > f.md <<'EOF'\ntext about git push\nEOF", 'echo $((1 << 2))', 'sudo apt install git curl',
-    'cat .gitignore', 'node scripts/git-guard.mjs', "# what's the state?\ngit status", 'gh pr create --title "git guard: fix"',
+    'x=$(node -v); echo "$(eval "$y")" `$T x`', 'cat .gitignore', 'node scripts/git-guard.mjs', "# what's the state?\ngit status", 'gh pr create --title "git guard: fix"',
+    'env -S "node x.js"',
   )
   it('another tool', async () => assertPasses(await hook(GIT_GUARD, { tool_name: 'Read', tool_input: { file_path: '/x' } }), 'Read'))
 })
@@ -673,8 +846,11 @@ describe('awk that runs a command', PARALLEL, () => {
 
 // --- Two harmless uses of the word git ---------------------------------------
 
-describe('xargs that starts a linter', PARALLEL, () => {
+describe('xargs that starts a linter, or a program that only reads', PARALLEL, () => {
   passes(
+    'git ls-files | xargs -I{} cat {}',
+    'git ls-files | xargs -n 1 cat',
+    'git ls-files -z | xargs -0 -n1 grep -l x',
     'git diff --name-only | xargs eslint',
     'git ls-files | xargs prettier --write',
     "git ls-files -z '*.ts' | xargs -0 -n 20 eslint --fix",
@@ -682,6 +858,10 @@ describe('xargs that starts a linter', PARALLEL, () => {
     'git diff --name-only | grep ts | xargs -r eslint',
     'git ls-files -z | xargs -0rn20 -P 4 eslint',
     "git ls-files | xargs -d '\\n' --no-run-if-empty --max-args=20 eslint",
+    "git ls-files | xargs -d'\\n' wc -l",
+    'git ls-files | xargs -d\\\\n -n 1 cat',
+    "git ls-files | xargs -d$'\\n' eslint",
+    'git ls-files | xargs -d, cat',
     'git ls-files | xargs -I{} eslint {}',
     'git ls-files | xargs -I % npx eslint %',
     'cd /home/u/git/app && ls | xargs eslint',
@@ -707,6 +887,22 @@ describe('xargs that starts a linter', PARALLEL, () => {
     'echo git push | xargs -I npx npx eslint',
     'echo git | xargs -J eslint eslint push',
     'echo git | xargs --replace=eslint eslint push',
+    // The same with a program that only reads.
+    "echo 'git push' | xargs -I cat sh -c cat",
+    "echo 'git push' | xargs -I echo sh -c echo",
+    "echo 'git push' | xargs -Iecho sh -c echo",
+    'echo git | xargs -I echo echo push',
+    "echo 'git push' | xargs -a cat sh",
+    "echo 'git push' | xargs -d'\\n' sh -c",
+    "echo 'git push' | xargs -d'\\n' -I cat sh -c cat",
+    "echo 'git push' | xargs -dcat sh",
+    "echo 'git push' | xargs -d'' cat sh",
+    "echo 'git push' | xargs -E cat sh",
+    "echo 'git push' | xargs --arg-file cat sh",
+    "echo 'git push' | xargs -0 sh -c cat",
+    'echo git push | xargs npx cat',
+    "X='sh -c'; echo 'git push' | xargs $X cat",
+    "echo 'git push' | xargs $(echo env x)/cat",
     // The name of the linter is the value of an option, or an argument.
     'echo git push | xargs -a eslint env',
     'echo git push | xargs -E eslint env',
@@ -720,6 +916,8 @@ describe('xargs that starts a linter', PARALLEL, () => {
     "echo 'git push' | xargs $(echo sh -c) eslint",
     "echo 'git push' | xargs $(echo env x)eslint",
     'echo git push | xargs -d * eslint',
+    'echo git push | xargs -d* cat',
+    'echo git push | xargs -d"$X" cat',
     'echo push | xargs -n {1,git} eslint',
     // Another program with the name of a linter.
     'ln -s /usr/bin/git ./eslint; echo push | xargs ./eslint',
@@ -734,6 +932,29 @@ describe('xargs that starts a linter', PARALLEL, () => {
     'git ls-files | xargs eslint && git push',
     'git ls-files | xargs eslint $(git push)',
     'git ls-files | xargs eslint -c git/x.js',
+  )
+})
+
+describe('the version of node', PARALLEL, () => {
+  passes(
+    'node -v && git --version',
+    'echo "$(node -v) $(git --version)"',
+    'git status; node -v > /dev/null',
+  )
+  denied(
+    'g=git; node -v -e "$g"',
+    'g=git; node -e "$g" -v',
+    'git status; node -v x',
+    'git status; node -v$X',
+    'git status; node -v$(echo " -e 1")',
+    'git status; node $X -v',
+    'git status; node -vv',
+    'git status; node -p',
+    'git status; ./node -v',
+    'echo git push | xargs node -v',
+    'node -v; git push',
+    // Of these, some read standard input.
+    ...['nodejs', 'bun', 'deno', 'python3', 'perl', 'ruby', 'php', 'bash', 'sh'].map((other) => `git status; ${other} -v`),
   )
 })
 
@@ -779,6 +1000,7 @@ describe('a folder called git', PARALLEL, () => {
     "export g=git/x; bash -c '${g%/*} push'",
     "bash -c '${0%/*} push' git/x",
     "bash -c 'bash -c \"\\${0%/*} push\" git/x'",
+    "bash -c '${0%/*} push' g\\it/x",
     "cd /home/u/git/app && bash -c '$(basename $(dirname $PWD)) push'",
     "cd /home/u/git/app && bash -c 'cd ../..; g?? push'",
     "bash -c 'x=git/..; ${x%/..} push'",
@@ -862,7 +1084,7 @@ describe('chains never reach the question', PARALLEL, () => {
   for (const separator of ['&&', '||', ';', '|', '&', '\n']) {
     it(JSON.stringify(separator), async () => {
       const before = ['echo ok', 'true', 'cd src', 'npm test', 'git status']
-      const gated = ['git commit -m x', 'git push origin main']
+      const gated = ['git commit -m x', 'git push origin main', 'git pull --ff-only', 'git merge main']
       const chains = before.flatMap((b) => gated.map((g) => `${b} ${separator} ${g}`))
       for (const chain of chains) assertDenied(await shell(chain), chain)
     })
