@@ -181,6 +181,22 @@ const LOOP_ENDS = new Set(['done', 'fi', 'esac'])
 // Commands that run text. If the text names git, it is denied, even when it is
 // harmless: a command built at run time cannot be read in advance.
 const EVALUATORS = new Set(['eval', 'source', '.', 'xargs', 'trap', 'alias'])
+// The exception for `xargs`: linters and formatters, which read the files they
+// are given and do not run their arguments. Only the bare name counts: `./eslint`
+// can be anything. Left out on purpose: pylint (`--init-hook` is code) and
+// actionlint (`-shellcheck` names a program).
+const LINTERS = new Set([
+  'eslint', 'prettier', 'biome', 'stylelint', 'oxlint', 'markdownlint', 'ruff', 'black', 'isort', 'flake8',
+  'gofmt', 'rustfmt', 'clang-format', 'shellcheck', 'shfmt',
+])
+// prettier (`--plugin`) and stylelint (`--custom-formatter`) import this address,
+// and the code is inside it.
+const DATA_ADDRESS = /\bdata:/i
+// The options of xargs that are read to find the program. A closed list: in
+// `xargs -I eslint eslint` the first `eslint` is a value, and xargs replaces the
+// second. `{}` and `%` are in the name of no linter.
+const XARGS_OPTION = /^(-[0rtx]+|-[0rtx]*[nPLs]\d+|-I(\{\}|%)|--(null|no-run-if-empty|verbose|exit)|--max-(args|procs|lines|chars)=\d+)$/
+const XARGS_OPTION_WITH_VALUE = [[/^-[0rtx]*[nPLs]$/, /^\d+$/], [/^-I$/, /^(\{\}|%)$/], [/^-d$/, /^\\?[^]$/]]
 const SHELLS = ['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish']
 const INTERPRETERS = new Set([
   ...SHELLS,
@@ -218,6 +234,20 @@ const RUNS_NO_TEXT = {
   deno: ['run', 'task', 'test', 'check', 'lint', 'fmt'],
   python: ['-m'], python3: ['-m'],
 }
+// The exception for a folder called git (see `writtenCode`). For a shell the
+// options before the code are a closed list: `bash -norc` and `bash -s x -c ls`
+// read standard input.
+const SHELL_CODE_ALONE = /^-[eiluvx]*c$/
+const SHELL_OPTION = /^-[eiluvx]+$/
+// Signs that code in another language starts a program. With one of them
+// `git/push` can become `git push`, so the folder is not believed.
+const PYTHON_STARTS = /process|\bsystem\b|popen|spawn|exec|eval|\bpty\b/i
+const JS_STARTS = /child_process|spawn|\beval\b|\bDeno\b|\bBun\b|["'`]bun["'`:]/
+const STARTS_PROGRAM = {
+  node: JS_STARTS, nodejs: JS_STARTS, bun: JS_STARTS, deno: JS_STARTS,
+  python: PYTHON_STARTS, python2: PYTHON_STARTS, python3: PYTHON_STARTS,
+}
+const OTHER_STARTS = /process|proc_open|\bsystem\b|popen|spawn|exec|eval|\bpty\b|passthru|\bopen|\bqx\b|%x|`/i
 // The language of awk has its own ways to run a command: `system(...)`, and a
 // pipe to or from a string or after `print`.
 const AWK = new Set(['awk', 'gawk', 'mawk', 'nawk'])
@@ -248,6 +278,10 @@ const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
 // The word `git` in a text: alone, as a default value (`${x:-git}`), or as one
 // of its programs with a dash (`git-push`, but not the file `git-guard.mjs`).
 const NAMES_GIT = /(^|[^A-Za-z0-9_.-]|\$\{\w+:?-)git([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9_.-])git-[a-z][a-z-]*(?![A-Za-z0-9_./-])/i
+// In a path, `git/` followed by a name is a folder. Only the rule on interpreters
+// asks this. What is left may still name the program: `/opt/git/bin/git push`.
+const GIT_FOLDER = /(?<![A-Za-z0-9_.-])git\/(?=\.?[A-Za-z0-9_@])/gi
+const namesProgram = (text) => NAMES_GIT.test(text.replace(GIT_FOLDER, 'folder/'))
 const baseName = (word) => word.split('/').pop()
 const isGit = (word) => /^git(\.exe)?$/i.test(baseName(word))
 // `git-push` and `/usr/lib/git-core/git-push` are `git push`.
@@ -485,7 +519,11 @@ function scan(src) {
         // The body belongs to the command that opened it: for an interpreter it
         // is code. An unquoted delimiter also lets `$(...)` run inside it.
         const last = commands[commands.length - 1]
-        if (last) last.heredoc += body
+        if (last) {
+          // The shell writes a part of it, or it follows the body of another command.
+          if (last.heredoc || (!literal && /[$`]/.test(body))) last.heredocUnclear = true
+          last.heredoc += body
+        }
         if (!literal) nested.push(...substitutions(body))
       }
       waiting = []
@@ -593,7 +631,7 @@ function judge(command, source, context, result) {
   const all = command.words.filter((w) => !w.redirect)
   const ownText = `${command.raw}\n${command.words.map((w) => w.text).join(' ')}\n${command.heredoc}`
   const segmentNamesGit = NAMES_GIT.test(ownText)
-  const sourceNamesGit = segmentNamesGit || NAMES_GIT.test(source)
+  const sourceNamesGit = segmentNamesGit || context.inGitFolder || NAMES_GIT.test(source)
   // Text that names git reaches this command on standard input.
   const inputNamesGit = NAMES_GIT.test(command.input) || (command.fed && sourceNamesGit)
 
@@ -645,11 +683,12 @@ function judge(command, source, context, result) {
   }
 
   if (EVALUATORS.has(name)) {
-    // `source ./file` runs a file, and `git ls-files | xargs wc -l` only reads.
-    // Anything else is judged on the whole text.
+    // `source ./file` runs a file, `git ls-files | xargs wc -l` only reads, and so
+    // does a linter. Anything else is judged on the whole text.
     const literalFile = (name === 'source' || name === '.') && args.length > 0 && !args[0].expanded
     const reader = name === 'xargs' && TEXT_ONLY.has(baseName(firstWord(args.map((a) => a.text)) ?? ''))
-    if (literalFile || reader ? segmentNamesGit : sourceNamesGit) {
+    const linter = name === 'xargs' && startsLinter(args) && !DATA_ADDRESS.test(source)
+    if (literalFile || reader || linter ? segmentNamesGit : sourceNamesGit) {
       deny(`\`${name}\` runs text that names git. A command built at run time cannot be checked in advance. Write the git command directly.`)
     }
     return
@@ -658,7 +697,10 @@ function judge(command, source, context, result) {
   if (INTERPRETERS.has(name)) {
     const words = args.map((a) => a.text)
     if (sourceNamesGit && (runsCode(name, words) || !runsFile(name, words))) {
-      deny(`\`${name}\` runs code given as text or on standard input, and the command names git. Write the git command directly, in a call of its own.`)
+      const text = `${source}\n${ownText}`
+      const code = namesProgram(text) ? null : writtenCode(name, args, command, text, context)
+      if (code === null) deny(`\`${name}\` runs code given as text or on standard input, and the command names git. Write the git command directly, in a call of its own.`)
+      else if (code) result.shellCode.push(code)
     }
     return
   }
@@ -715,6 +757,52 @@ function judge(command, source, context, result) {
       else deny(`\`${name}\` runs code given as text, and the code names git. Write the git command directly, in a call of its own.`)
     }
   })
+}
+
+// Whether `xargs` starts a linter. The reading stops at the first word that is
+// not a known option: that word must be the program, or `npx` and then the
+// program. Nothing up to there may be written by the shell.
+function startsLinter(args) {
+  let i = 0
+  for (;;) {
+    const [option, value] = [args[i]?.text ?? '', args[i + 1]?.text ?? '']
+    if (XARGS_OPTION.test(option)) i++
+    else if (XARGS_OPTION_WITH_VALUE.some(([name, form]) => name.test(option) && form.test(value))) i += 2
+    else break
+  }
+  if (args[i]?.text === 'npx') i++
+  return LINTERS.has(args[i]?.text) &&
+    args.slice(0, i + 1).every((a) => !a.expanded && !shellRewrites(a.bare.replace('{}', '')))
+}
+
+// For an interpreter in a command that names git only as a folder: what it runs,
+// if the command shows all of it. The answer is shell code, to be judged like any
+// other command; or '' if there is nothing more to read; or null, and then the
+// folder is no excuse. A path can be cut down to `git` (`${g%/*}`), or its slash
+// can become a space, so whatever is not in one of these forms stays denied.
+function writtenCode(name, args, command, text, context) {
+  const shell = SHELLS.includes(name)
+  // fish has another syntax.
+  if (name === 'fish' || (shell && context.assignsShellText)) return null
+  if (args.some((a) => a.expanded || shellRewrites(a.bare))) return null
+  const words = args.map((a) => a.text)
+  const safe = (code) => (shell ? code : (STARTS_PROGRAM[name] ?? OTHER_STARTS).test(text) ? null : '')
+
+  // Code in an argument.
+  const isCode = (w) => (shell ? SHELL_CODE_ALONE : CODE_OPTION[name]).test(w) || (name === 'deno' && w === 'eval')
+  const at = words.findIndex(isCode)
+  if (at !== -1) {
+    if (!words.slice(0, at).every((w) => (shell ? SHELL_OPTION : /^-./).test(w))) return null
+    return shell && !/^[^-+]/.test(words[at + 1] ?? '') ? null : safe(words[at + 1])
+  }
+  if (command.fed || command.words.some((w) => w.redirect && w.redirect.startsWith('<'))) return null
+  // Code in a heredoc.
+  if (command.heredoc) {
+    const readsIt = words.length === 0 || (words[0] === '-' && (!shell || words.length === 1))
+    return readsIt && !command.heredocUnclear ? safe(command.heredoc) : null
+  }
+  // A file, by any name. `run` and `exec` of deno and bun are not files.
+  return name !== 'deno' && name !== 'bun' && /^(?!\/+(dev|proc)\/)[\w~./]/.test(words[0] ?? '') ? '' : null
 }
 
 // Whether word `i` is a script file, and not the value of an option.
@@ -960,23 +1048,29 @@ const MAX_SOURCES = 64
 
 function analyse(call, tool) {
   const reasons = []
-  const result = { gate: null, more: [], deny: (reason) => reasons.push(reason) }
-  const queue = [call]
+  const result = { gate: null, more: [], shellCode: [], deny: (reason) => reasons.push(reason) }
+  // `inGitFolder` goes with the code of a shell whose command names git as a
+  // folder: that code is judged as if it named git too.
+  const queue = [{ source: call, inGitFolder: false }]
   const seen = new Set()
   while (queue.length) {
-    const source = queue.shift()
-    if (seen.has(source)) continue
+    const { source, inGitFolder } = queue.shift()
+    const key = `${inGitFolder} ${source}`
+    if (seen.has(key)) continue
     if (seen.size >= MAX_SOURCES) {
       reasons.push(`The command nests more than ${MAX_SOURCES} commands. What the guard does not read it does not approve. Split it into separate calls.`)
       break
     }
-    seen.add(source)
+    seen.add(key)
     const { commands, nested } = scan(source)
     const variable = exportedToGit(commands, source)
     if (variable) reasons.push(`\`${variable}\` is exported in a command that names git. Git would read it and could run a program or use another configuration.`)
-    const context = { tool, root: source === call, commands: commands.length, nested: nested.length }
+    // Bash expands some variables and runs what is inside (`BASH_ENV`, `PS4`).
+    const assignsShellText = commands.some((c) => c.words.some((w) => ASSIGNMENT.test(w.text) && (/[$`]/.test(w.text) || NAMES_GIT.test(w.text))))
+    const context = { tool, root: source === call, commands: commands.length, nested: nested.length, inGitFolder, assignsShellText }
     for (const c of commands) judge(c, source, context, result)
-    queue.push(...nested, ...result.more.splice(0))
+    queue.push(...[...nested, ...result.more.splice(0)].map((text) => ({ source: text, inGitFolder })))
+    queue.push(...result.shellCode.splice(0).map((text) => ({ source: text, inGitFolder: true })))
   }
   return { reasons, gate: result.gate, args: result.args, writes: result.writes }
 }

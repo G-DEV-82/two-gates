@@ -671,6 +671,162 @@ describe('awk that runs a command', PARALLEL, () => {
   )
 })
 
+// --- Two harmless uses of the word git ---------------------------------------
+
+describe('xargs that starts a linter', PARALLEL, () => {
+  passes(
+    'git diff --name-only | xargs eslint',
+    'git ls-files | xargs prettier --write',
+    "git ls-files -z '*.ts' | xargs -0 -n 20 eslint --fix",
+    'git diff --name-only | xargs npx eslint',
+    'git diff --name-only | grep ts | xargs -r eslint',
+    'git ls-files -z | xargs -0rn20 -P 4 eslint',
+    "git ls-files | xargs -d '\\n' --no-run-if-empty --max-args=20 eslint",
+    'git ls-files | xargs -I{} eslint {}',
+    'git ls-files | xargs -I % npx eslint %',
+    'cd /home/u/git/app && ls | xargs eslint',
+    ...['biome check', 'stylelint', 'oxlint', 'markdownlint', 'ruff check', 'black', 'isort', 'flake8', 'gofmt -l', 'rustfmt --check',
+      'clang-format -i', 'shellcheck', 'shfmt -d'].map((linter) => `git ls-files | xargs ${linter}`),
+  )
+  denied(
+    'echo push | xargs git',
+    "echo 'git push' | xargs -I{} sh -c {}",
+    'echo git push | xargs env',
+    'echo git push | xargs timeout 5',
+    'echo git push | xargs npx',
+    'echo git push | xargs parallel',
+    'echo git push | xargs -I{} {}',
+    'git log -1 --format=%B | xargs env',
+    'git log -1 --format=%B | xargs xargs',
+    'git log -1 --format=%B | xargs -0 node -e',
+    'git ls-files | xargs git add -f',
+    'git ls-files | xargs $TOOL',
+    // The name of the linter is the text that xargs replaces.
+    'echo git | xargs -I eslint eslint push',
+    'echo git | xargs -Ieslint eslint push',
+    'echo git push | xargs -I npx npx eslint',
+    'echo git | xargs -J eslint eslint push',
+    'echo git | xargs --replace=eslint eslint push',
+    // The name of the linter is the value of an option, or an argument.
+    'echo git push | xargs -a eslint env',
+    'echo git push | xargs -E eslint env',
+    'echo git push | xargs -n 1 env eslint',
+    "echo 'git push' | xargs -0 sh -c eslint",
+    "echo 'git push' | xargs npx -c eslint",
+    "echo 'git push' | xargs npx -p eslint",
+    'echo git push | xargs npx npx eslint',
+    // What comes before the name is written by the shell.
+    "X='sh -c'; echo 'git push' | xargs $X eslint",
+    "echo 'git push' | xargs $(echo sh -c) eslint",
+    "echo 'git push' | xargs $(echo env x)eslint",
+    'echo git push | xargs -d * eslint',
+    'echo push | xargs -n {1,git} eslint',
+    // Another program with the name of a linter.
+    'ln -s /usr/bin/git ./eslint; echo push | xargs ./eslint',
+    'echo git push | xargs npx eslint@npm:x',
+    // These run an argument: pylint has --init-hook, and prettier and stylelint
+    // import a `data:` address.
+    'git log -1 --format=%B | xargs pylint',
+    "echo '--plugin=data:text/javascript,run(\"git push\")' | xargs -0 prettier x.js",
+    "echo '--custom-formatter=data:text/javascript,run(\"git push\")' | xargs -0 npx stylelint",
+    // The rest of the call is judged as before.
+    "echo 'git push' | xargs eslint | sh",
+    'git ls-files | xargs eslint && git push',
+    'git ls-files | xargs eslint $(git push)',
+    'git ls-files | xargs eslint -c git/x.js',
+  )
+})
+
+describe('a folder called git', PARALLEL, () => {
+  passes(
+    "cd /home/u/git/app && node -e 'console.log(1)'",
+    "bash -c 'ls /home/u/git/app'",
+    "cd ~/git/app && python3 -c 'print(1)'",
+    "bash -lc 'cd ~/git/app && npm test'",
+    "sh -e -c 'cd /home/git/git/app; ls' x",
+    "bash -c 'ls /home/u/git/.config | xargs eslint'",
+    "node -e 'console.log(require(\"/home/u/git/app/package.json\").version)'",
+    "node --input-type=module -e 'console.log(/a/.exec(\"a\"))' /home/u/git/app",
+    "cd ~/git/app && npm ls --json | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'",
+    "cd ~/git/app && python3 - <<'E'\nprint(1)\nE",
+    "cd ~/git/app && bash <<'E'\nls\nE",
+    "cd ~/git/app && python3 -c 'print(open(\"x\").read())' | head",
+    "cd ~/git/app && perl -i -pe 's/a/b/' x.txt",
+    'cd ~/git/app && node .',
+    'cd ~/git/app && bash ./run',
+    "D=~/git/app; cd $D && node -e 'console.log(1)'",
+    "docker exec box bash -c 'ls /home/u/git/app'",
+  )
+  denied(
+    "bash -c 'cd /home/u/git/app && git push'",
+    "cd /home/u/git/app && bash -c 'git push'",
+    "cd /home/u/git/app && node -e 'require(\"child_process\").execSync(\"git push\")'",
+    "cd /home/u/git/app && echo 'git push' | bash",
+    "bash -c '/opt/git/bin/git push'",
+    "bash -c '/usr/lib/git-core/git-push'",
+    'g=/usr/bin/git/; ${g%/} push',
+    "bash -c 'g=git/; ${g%/} push'",
+    "bash -c '/opt/git/libexec/git-push'",
+    "bash -c '/home/git/git push'",
+    'node -e \'run("/usr/bin/git", "push")\'',
+    'python3 -c \'run("/usr/bin/git/".rstrip("/"), "push")\'',
+    // The path is cut down to the name of the program.
+    'g=/usr/bin/git/x; ${g%/*} push',
+    "bash -c 'g=git/x; ${g%/*} push'",
+    "bash -c 'g=git/x; find . -maxdepth 0 -exec ${g%/*} push \\;'",
+    "bash -c 'echo $(${0%/*} push)' git/x",
+    'read g <<< git/x; bash -c "${g%/*} push"',
+    "export g=git/x; bash -c '${g%/*} push'",
+    "bash -c '${0%/*} push' git/x",
+    "bash -c 'bash -c \"\\${0%/*} push\" git/x'",
+    "cd /home/u/git/app && bash -c '$(basename $(dirname $PWD)) push'",
+    "cd /home/u/git/app && bash -c 'cd ../..; g?? push'",
+    "bash -c 'x=git/..; ${x%/..} push'",
+    // The slash becomes a space: `git/push` is `git push`.
+    "bash -c 'IFS=/; c=git/push; $c'",
+    "bash -c 'eval $(echo git/push | tr / \" \")'",
+    "echo git/push | tr / ' ' | bash",
+    "echo git/push | tr / ' ' | bash -norc",
+    "echo git/push | tr / ' ' | bash -rcfile x",
+    "echo git/push | tr / ' ' | bash -s x -c ls",
+    "echo git/push | tr / ' ' | bash -c bash",
+    "echo git/push | tr / ' ' | bash -c 'cat | sh'",
+    "echo git/push | tr / ' ' | python3 - -c 1",
+    "echo git/push | tr / ' ' | bash ../../dev/stdin",
+    "exec < <(echo git/push | tr / ' '); bash /dev/stdin",
+    "bash <(echo git/push | tr / ' ')",
+    "bash <<< $(echo git/push | tr / ' ')",
+    "read c <<< git/push; bash <<E\n${c/\\// }\nE",
+    "read c <<< git/push; bash <<'E' <<< \"${c/\\// }\"\nls\nE",
+    // The guard gives both texts to bash: the quote in the first would hide the second.
+    "cd ~/git/app; cat <<'A'; bash <<'B'\nx='\nA\n$(basename ${PWD%/*}) push\n: '\nB",
+    // Bash expands the value of these variables, and runs what is inside.
+    "BASH_ENV='$(IFS=/; c=git/push; $c)' bash -c ls",
+    "cd ~/git/app; export PS4='$($(basename ${PWD%/*}) push)'; bash -xc ls",
+    // Code in another language cannot be read, so it must not start programs.
+    "python3 -c 'import os; os.system(\"git/push\".replace(\"/\", \" \"))'",
+    "node -e 'require(\"child_process\").execSync(\"git/push\".replace(\"/\", \" \"))'",
+    "NODE_OPTIONS='--import=data:text/javascript,import(\"child_process\")' node -e 1 git/push",
+    "perl -e '$_ = \"git/push\"; s,/, ,; `$_`'",
+    "ruby -e 'open(\"|\" + \"git/push\".tr(\"/\", \" \"))'",
+    "ruby -ropen3 -e 'Open3.capture2(\"git/push\".tr(\"/\", \" \"))'",
+    "bun -e 'import { $ } from \"bun\"; await $`${\"git/x\".slice(0, 3)} push`'",
+    "php -r 'passthru(strtr(\"git/push\", \"/\", \" \"));'",
+    "deno eval 'new Deno.Command(\"git/x\".slice(0, 3), { args: [\"push\"] }).spawn()'",
+    "python3 - <<'E'\nimport subprocess\nsubprocess.run('git/push'.split('/'))\nE",
+    // Only interpreters read a folder there.
+    "eval 'ls /home/u/git/app'",
+    'cd /home/u/git/app && $TOOL push',
+    // Written in part at run time, or in a form that is not read.
+    'cd /home/u/git/app && bash -c "$X"',
+    'cd /home/u/git/app && node -e "$X"',
+    'cd /home/u/git/app && bash',
+    "fish -c 'set g git/x; command (dirname $g) push'",
+    // The same text was read before, outside the shell that names the folder.
+    "cd ~/git/app; echo $($(basename ${PWD%/*}) push); bash -c '$(basename ${PWD%/*}) push'",
+  )
+})
+
 // --- When the guard does not understand --------------------------------------
 
 describe('what git-guard cannot read, it denies', PARALLEL, () => {
