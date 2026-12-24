@@ -100,9 +100,11 @@ const CONDITIONAL = {
       const read = ['--get', '--get-all', '--get-regexp', '--list', '-l']
       const extra = ['--show-origin', '--show-scope', '--global', '--local', '--system', '--name-only', '--null', '-z', '--bool', '--int']
       if (a.length === 1 && /^[A-Za-z].*\./.test(a[0])) return true // `git config user.name` reads
-      return a.some((x) => read.includes(x)) && options(a).every((x) => read.includes(x) || extra.includes(x))
+      // After the name of the key, git takes an option as the value to write.
+      const key = a.findIndex((x) => !x.startsWith('-'))
+      return a.slice(0, key === -1 ? a.length : key).some((x) => read.includes(x)) && options(a).every((x) => read.includes(x) || extra.includes(x))
     },
-    forms: '`--get` and `--list`. Writing can add an alias or switch the git hooks off',
+    forms: '`--get` and `--list`, before the name of the key. Writing can add an alias or switch the git hooks off',
   },
   fetch: {
     // A refspec `src:dst` writes the ref `dst`, which can be a local branch.
@@ -136,7 +138,12 @@ const CONDITIONAL = {
     forms: 'anything except `-C`/`--force-create`, which overwrite an existing branch',
   },
   'symbolic-ref': {
-    ok: (a) => a.filter((x) => !x.startsWith('-')).length <= 1 && !hasLong(a, ['--delete']) && !hasShort(a, 'd'),
+    // After `--` every word is an argument, also `-x`.
+    ok: (a) => {
+      const end = a.includes('--') ? a.indexOf('--') : a.length
+      const names = a.filter((x, i) => i > end || !x.startsWith('-'))
+      return names.length <= 1 && !hasLong(a, ['--delete']) && !hasShort(a, 'd')
+    },
     forms: 'reading. With two arguments it rewrites a ref',
   },
   tag: {
@@ -173,7 +180,10 @@ const WRAPPERS = new Set([
 // takes one, and in `-udeploy` it is in the same word.
 const WRAPPER_VALUES = {
   env: ['uC', '--unset', '--chdir'],
-  sudo: ['ugCpDRrTtUh', '--user', '--group'],
+  sudo: [
+    'ugCpDRrTtUh', '--user', '--group', '--close-from', '--prompt', '--chdir', '--chroot', '--role',
+    '--command-timeout', '--type', '--other-user', '--host',
+  ],
   doas: ['uC'],
   timeout: ['sk', '--signal', '--kill-after'],
   nice: ['n', '--adjustment'],
@@ -270,6 +280,10 @@ const RUNS_NO_TEXT = {
 }
 // Python modules that run standard input, or an argument, as code.
 const MODULE_RUNS_CODE = /^(code|asyncio|pdb|timeit)$/
+// Python modules, besides `LINTERS`, for which `git` is just a word: `-k git` of
+// pytest is a filter. Any other module can run the words after it, as `dotenv run`
+// does, so they are judged.
+const TEXT_MODULES = new Set(['pytest', 'unittest', 'pip', 'venv', 'http.server', 'mypy', 'pygments'])
 // The exception for a folder called git (see `writtenCode`). For a shell the
 // options before the code are a closed list: `bash -norc` and `bash -s x -c ls`
 // read standard input.
@@ -301,6 +315,9 @@ function awkRunsCommand(program) {
 // read again as a new source. Without them, most of these read the command from
 // standard input.
 const LAUNCHERS = new Set(['crontab', 'ssh', 'watch', 'parallel', 'flock', 'su', 'script', 'tmux', 'screen', 'at', 'batch'])
+// These open a shell too, or are one. What they read on standard input counts in the
+// same way. Their arguments are judged like those of an unknown program.
+const OPENS_SHELL = new Set(['runuser', 'newgrp', 'sg', 'unshare', 'nsenter', 'chroot', 'setarch', 'fakeroot', 'rbash', 'csh', 'tcsh', 'mksh'])
 
 // Commands for which `git` is just a word in the arguments: `grep git README`.
 // With any other command, `git` after the first word is read as a git command:
@@ -557,10 +574,13 @@ function scan(src) {
     if (current?.bare === ']]') test = false
     current = null
   }
-  const endCommand = (at) => {
+  // `f() {` and `function f {` define a function: the command keeps its name.
+  const endCommand = (at, parentheses = false) => {
     endWord()
     if (words.length) {
       const command = { words, raw: src.slice(start, at).trim(), heredoc: '', input: '', fed: piped || fed }
+      if (parentheses) command.defines = words.at(-1).text
+      else if (opens('function', words)) command.defines = words[words.findIndex((w) => w.text === 'function') + 1]?.text
       commands.push(command)
       for (const heredoc of waiting) heredoc.owner ??= command
       if (piped && LOOPS.has(words[0].text)) wholeLoop = true
@@ -675,7 +695,7 @@ function scan(src) {
     // Braces group commands only when they stand alone: `-m x{}` is one word.
     if (ch === '(' || ch === ')' || ((ch === '{' || ch === '}') && !current && /^([\s;&|)]|$)/.test(src[i + 1] ?? ''))) {
       const feeds = fed
-      endCommand(i)
+      endCommand(i, ch === '(' && src[skipBlanks(src, i + 1)] === ')')
       depth += ch === '(' || ch === '{' ? 1 : -1
       groupEnded = ch === ')' || ch === '}'
       // In `ssh host < <(echo x)` the text goes to the command before.
@@ -708,6 +728,7 @@ function scan(src) {
 // --- Rules -------------------------------------------------------------------
 
 const quote = (s) => `\`${s.length > 120 ? s.slice(0, 117) + '...' : s}\``
+const runsInput = (name) => `\`${name}\` can run what it reads on standard input, and that text names git. Write the git command directly, in a call of its own.`
 
 // Finds the command a segment runs, then decides. `context` says whether the
 // segment is the whole Bash call, which is what the canonical form requires.
@@ -727,14 +748,13 @@ function judge(command, source, context, result) {
   let pager = null
   let skipped = 0
   let sudoShell = false
-  const readsInput = (name) => deny(`\`${name}\` can run what it reads on standard input, and that text names git. Write the git command directly, in a call of its own.`)
   for (;;) {
     for (; k < all.length && ASSIGNMENT.test(all[k].text); k++) {
       if (/^(GIT_)?PAGER=cat$/.test(all[k].text) && !all[k].expanded) pager = all[k].text
       else assigned = ASSIGNMENT.exec(all[k].text)[1]
     }
     if (k >= all.length) {
-      if (sudoShell && inputNamesGit) readsInput('sudo')
+      if (sudoShell && inputNamesGit) deny(runsInput('sudo'))
       return
     }
     const name = baseName(all[k].text)
@@ -759,6 +779,13 @@ function judge(command, source, context, result) {
   const head = rest[0]
   const name = baseName(head.text)
   const args = rest.slice(1)
+
+  // What a function does with its standard input is not worked out: it can give it to
+  // a shell. The output of git is not such a text: `git ls-files | f` passes.
+  if (context.functions.has(head.text) && !command.defines && (namesProgram(command.input) || (command.fed && context.saysGit))) {
+    deny(`${quote(head.text)} is a function of this command, and the text that it reads on standard input names git. A shell inside it would run that text. Write the git command directly, in a call of its own.`)
+    return
+  }
 
   if (isGit(head.text)) {
     judgeGit({ rest, assigned, pager, skipped, raw: command.raw, source, context, written: command.words.find(writesFile) }, result)
@@ -806,8 +833,10 @@ function judge(command, source, context, result) {
       else if (code) result.shellCode.push(code)
       return
     }
-    // `bash retry.sh git push` is judged like `./retry.sh git push`.
-    judgeArguments(name, args.slice(script + 1), segmentNamesGit, false, inner, result)
+    // `bash retry.sh git push` is judged like `./retry.sh git push`, and
+    // `python3 -m dotenv run git push` like `dotenv run git push`.
+    const module = language === 'python' && words[0] === '-m'
+    judgeArguments(name, args.slice(script + 1), segmentNamesGit, module && inputNamesGit, inner, result)
     return
   }
 
@@ -819,7 +848,7 @@ function judge(command, source, context, result) {
   }
 
   if (LAUNCHERS.has(name)) {
-    if (inputNamesGit) readsInput(name)
+    if (inputNamesGit) deny(runsInput(name))
     // The first word is a host, a file or an option, and `ssh test` does not run
     // `test`. A `#` glued to a word is a format of tmux, not a comment.
     else if (segmentNamesGit) {
@@ -851,6 +880,11 @@ function judge(command, source, context, result) {
 // together with any quoted argument that starts with `git `.
 function judgeArguments(name, args, segmentNamesGit, inputNamesGit, inner, { deny, more }) {
   if (!segmentNamesGit && !inputNamesGit) return
+  const shell = inputNamesGit && [name, ...args.map((a) => a.text)].find((x) => OPENS_SHELL.has(x))
+  if (shell) {
+    deny(runsInput(shell))
+    return
+  }
   const built = args.find(becomesGit)
   if (built) {
     deny(`The shell turns ${quote(built.text)} into a git command before it runs. Write \`git ...\` in full.`)
@@ -955,6 +989,7 @@ function runsCode(language, words) {
 // standard input. The first word that settles it decides: in `python3 - x.py` and
 // `bash -s x.sh` the file name is only an argument, in `python3 x.py -` the dash
 // is. For `node --test x.mjs` the answer is the end: no file gets the arguments.
+// For `python3 -m x` it is the module, which gets them like a file.
 function scriptAt(language, words) {
   const noText = RUNS_NO_TEXT[language] ?? []
   // For a shell, `-` only ends the options: `bash - x.sh` runs the file.
@@ -962,7 +997,9 @@ function scriptAt(language, words) {
   for (const [i, text] of words.entries()) {
     if (input.test(text) || STDIN_FILE.test(text)) return -1
     if ((i === 0 || text.startsWith('--')) && text !== 'run' && [...noText, '--version'].includes(text)) {
-      return text === '-m' && MODULE_RUNS_CODE.test(words[1]) ? -1 : words.length
+      if (text !== '-m') return words.length
+      if (MODULE_RUNS_CODE.test(words[1])) return -1
+      return TEXT_MODULES.has(words[1]) || LINTERS.has(words[1]) ? words.length : 1
     }
     if (isScript(language, words, i)) return i
   }
@@ -1220,6 +1257,13 @@ function exportedToGit(commands, source) {
   return null
 }
 
+// Whether a command that is not git itself has the word `git` in its text, as
+// `echo 'git pull'` has. What is inside `$(...)` is not part of that text.
+function saysGit({ words, heredoc }) {
+  const first = words.find((w) => !KEYWORDS.has(w.text) && !WRAPPERS.has(w.text) && !ASSIGNMENT.test(w.text))
+  return !(first && isGit(first.text)) && namesProgram(`${words.map((w) => w.text).join(' ')}\n${heredoc}`)
+}
+
 const MAX_SOURCES = 64
 
 function analyse(call, tool) {
@@ -1230,6 +1274,7 @@ function analyse(call, tool) {
   // judged as if they named git too.
   const queue = [{ source: call, around: false }]
   const seen = new Set()
+  const functions = new Set()
   while (queue.length) {
     const { source, around } = queue.shift()
     const key = `${around} ${source}`
@@ -1249,7 +1294,11 @@ function analyse(call, tool) {
     }
     // Bash expands some variables and runs what is inside (`BASH_ENV`, `PS4`).
     const assignsShellText = commands.some((c) => c.words.some((w) => ASSIGNMENT.test(w.text) && (/[$`]/.test(w.text) || NAMES_GIT.test(w.text))))
-    const context = { tool, root: source === call, commands: commands.length, nested: nested.length, comment, namesGit, assignsShellText }
+    for (const c of commands) if (c.defines) functions.add(c.defines)
+    const context = {
+      tool, root: source === call, commands: commands.length, nested: nested.length, comment, namesGit, assignsShellText,
+      functions, saysGit: functions.size > 0 && commands.some(saysGit),
+    }
     for (const c of commands) judge(c, source, context, result)
     queue.push(...nested.map((text) => ({ source: text, around: namesGit })))
     queue.push(...result.more.splice(0).map((text) => ({ source: text, around })))

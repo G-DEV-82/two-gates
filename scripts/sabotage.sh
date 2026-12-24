@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# sabotage.sh: backup and restore ONE file, outside the repository.
-# Used by the skill /two-gates:sabotage.
+# sabotage.sh: backup and restore ONE file. Used by the skill /two-gates:sabotage.
 #
 #   sabotage.sh backup  <file>   keep a copy; refuses if there is one already
 #   sabotage.sh restore <file>   copy it back, compare, then delete the copy;
 #                                fails, and keeps it, if they differ. What it
 #                                replaces is saved first, and it says where
+#
+# The copies stay in the git folder of the repository that holds the file, in
+# `two-gates/sabotage/`, and what a restore replaces in `two-gates/sabotage-replaced/`.
+# Git does not see them there, and they last when the temporary folder is emptied.
+# A worktree has a git folder of its own. For a file that is in no repository they
+# are in the temporary folder: `two-gates-sabotage/`, `two-gates-sabotage-replaced/`.
 #
 # It refuses the files that make up the gate (see file-guard.mjs).
 set -euo pipefail
@@ -18,7 +23,6 @@ if [ -z "$command" ] || [ -z "$file" ]; then
 fi
 
 root=${CLAUDE_PROJECT_DIR:-$PWD}
-store=${TMPDIR:-/tmp}/two-gates-sabotage
 case "$file" in
   /*) path=$file ;;
   *) path=$root/$file ;;
@@ -37,6 +41,18 @@ done
 # One name for each file. If ./a and a had a copy each, a second backup would
 # not see the first, and a restore could bring back the wrong one.
 folder=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) && path=$folder/$(basename "$path")
+
+# The folder of the file can be gone at the restore: then the nearest one above it.
+near=$(dirname "$path")
+while [ ! -d "$near" ]; do near=$(dirname "$near"); done
+# GIT_DIR, which git sets for its hooks, would name another repository.
+if git_dir=$(env -u GIT_DIR git -C "$near" rev-parse --absolute-git-dir 2>/dev/null); then
+  store=$git_dir/two-gates/sabotage
+  other="with another path"
+else
+  store=${TMPDIR:-/tmp}/two-gates-sabotage
+  other="with another path or another TMPDIR"
+fi
 
 # Where the copy of this path is recorded. git hash-object needs no repository
 # and exists on every system that has git.
@@ -60,7 +76,7 @@ case "$command" in
     echo "backup: $file -> $copy"
     ;;
   restore)
-    [ -f "$copy" ] || { echo "restore: no backup of $file in $store: never made, already restored, or made with another TMPDIR" >&2; exit 67; }
+    [ -f "$copy" ] || { echo "restore: no backup of $path in $store: never made, already restored, or made $other" >&2; exit 67; }
     # It can be later work, and not the sabotage.
     if [ -e "$path" ] && ! cmp -s "$copy" "$path"; then
       mkdir -p "$store-replaced"

@@ -13,3 +13,6 @@ CLAUDE.local.md
 
 node_modules/
 .DS_Store
+
+# Built site
+/_site/

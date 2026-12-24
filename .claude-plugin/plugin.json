@@ -10,6 +10,6 @@
   "license": "MIT",
   "keywords": ["code-review", "git", "hooks", "human-in-the-loop"],
   "engines": {
-    "claude-code": ">=2.1.295"
+    "claude-code": ">=2.1.314"
   }
 }

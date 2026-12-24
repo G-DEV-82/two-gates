@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict'
 import { execFile, execFileSync } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
@@ -1104,6 +1104,24 @@ describe('sudo that starts a shell reads standard input', PARALLEL, () => {
   )
 })
 
+// Without the value, the guard took it for the command: `sudo --chdir /srv/test`
+// looked like a call of `test`, which runs nothing.
+describe('the long options of sudo that take a value', PARALLEL, () => {
+  for (const option of ['--user', '--group', '--close-from', '--prompt', '--chroot', '--role', '--command-timeout', '--type', '--other-user', '--host']) {
+    denied(`sudo ${option} test git push`, `sudo ${option}=test git push`)
+  }
+  denied(
+    'sudo --chdir /srv/test git push', 'sudo --chdir=/srv/test git push',
+    'sudo -u deploy --chdir /srv/app/test git pull --ff-only', 'sudo --chdir /srv/test --prompt test git push',
+    // This one takes a value only after `=`.
+    'sudo --preserve-env git push', 'sudo --preserve-env=HOME git push',
+  )
+  passes(
+    'sudo --chdir /srv/app git status', 'sudo --chdir=/srv/app git status', 'sudo --chdir git git status', 'sudo --prompt test git status',
+    'sudo -n systemctl restart x', 'sudo --non-interactive git status',
+  )
+})
+
 describe('the words given to a launcher', PARALLEL, () => {
   denied(
     "tmux new-session -d -P -F '#{pane_id}' 'git push'; sleep 1",
@@ -1468,6 +1486,140 @@ describe('long commands are read within the time limit of the hook', PARALLEL, (
   })
 })
 
+// --- Found by a test from outside --------------------------------------------
+
+// The words after the module are judged like those of any other program.
+describe('a Python module that starts the command after it', PARALLEL, () => {
+  denied(
+    'python3 -m dotenv run -- git push origin main',
+    'python3 -m dotenv run -- git commit -am "fix: x"',
+    'python3 -m poetry run git commit',
+    'python3 -m poetry run git reset --hard',
+    'python3 -m dotenv run -- bash -c "cd x; git push"',
+    "python3 -m dotenv run -- bash <<'E'\ngit push\nE",
+    'python3 -m watchfiles "git push" src',
+    'python3.12 -m dotenv run -- git push',
+    'uv run python -m dotenv run -- git push',
+  )
+  passes(
+    'python3 -m dotenv run -- git status',
+    'python3 -m poetry run pytest; git status',
+    // For these modules `git` is just a word.
+    'python3 -m pytest -k git',
+    'python3 -m pytest -k git -q',
+    'python3 -m pytest -k git tests/',
+    'python3 -m pytest -k "git and not push" tests/',
+    'python3 -m pip install git',
+    'python3 -m pip install git+https://example.com/x.git -q',
+    'python3 -m http.server',
+    'git status; python3 -m http.server 8000',
+    'python3 -m black git tests',
+    'git show HEAD:x.sh | python3 -m pygments -l bash',
+  )
+})
+
+describe('a program that opens a shell reads standard input', PARALLEL, () => {
+  denied(
+    ...['runuser -l deploy', 'newgrp docker', 'sg docker', 'unshare', 'nsenter -t 1 -m', 'chroot /srv', 'setarch x86_64', 'fakeroot', 'rbash', 'csh', 'tcsh', 'mksh']
+      .map((program) => `${program} <<'EOF'\ncd app\ngit pull --ff-only\nEOF`),
+    'echo "cd app && git pull --ff-only" | runuser -l deploy',
+    "unshare <<< 'git push origin main'",
+    "sudo runuser -l deploy <<< 'git push'",
+    "docker exec -i box chroot /srv <<< 'git push'",
+    // Their arguments are still read one by one.
+    'runuser -u deploy -- git push',
+    "runuser -l deploy -c 'cd app && git pull'",
+    'runuser root -c "\n#don\'t stop\ngit push origin main\n#don\'t stop\n"',
+  )
+  passes(
+    "newgrp docker <<'EOF'\ndocker compose up -d\nEOF",
+    'runuser -u deploy -- git status',
+    "runuser -l deploy -c 'cd app && git status'",
+    'git status; runuser -l deploy -c uptime',
+    'git ls-files | rsync --files-from=- . host:/srv/chroot',
+    // These read text and do not run it.
+    "cat > note.md <<'EOF'\nhow to git push\nEOF",
+    "tee note.md <<'EOF'\nhow to git push\nEOF",
+    "echo 'how to git push' | tee note.md",
+    "psql shop <<'EOF'\ninsert into notes values ('how to git push');\nEOF",
+    "gh pr create --title x --body-file - <<'EOF'\nhow to git push\nEOF",
+    "echo 'how to git push' | gh pr create --title x --body-file -",
+  )
+})
+
+describe('a function of the same command that receives text', PARALLEL, () => {
+  const text = "<<'EOF'\ncd app\ngit pull --ff-only\nEOF"
+  denied(
+    `on_server() { ssh deploy@web1 'bash -s'; }\non_server ${text}`,
+    `as_root() { su - root; }\nas_root ${text}`,
+    `on_server () ( ssh web1 )\non_server ${text}`,
+    `function on_server { ssh web1; }\non_server ${text}`,
+    `function on_server() {\n  ssh web1\n}\non_server ${text}`,
+    `if true; then on_server() { ssh web1; }; fi; time on_server ${text}`,
+    "on_server() { ssh web1; }; on_server <<< 'git push'",
+    "on_server() { ssh web1; }; echo 'cd app && git pull' | on_server",
+    "on_server() { ssh web1; }; on_server < <(echo 'git push')",
+    "on_server() { ssh web1; }; { on_server; } <<< 'git push'",
+    `on_server() { ssh web1; }; cat ${text.replace("'EOF'", "'EOF' | on_server")}`,
+    `on_server() { ssh web1; }; x="$(on_server ${text}\n)"`,
+    // The name of a function comes before the program with the same name.
+    "cat() { bash; }; cat <<< 'git push'",
+    "git() { bash; }; git <<< 'git push'",
+    // What the function does with the text is not worked out.
+    "note() { tee note.md; }; note <<< 'how to git push'",
+  )
+  passes(
+    "on_server() { ssh web1; }; on_server <<< 'uptime'; git status",
+    "on_server() { ssh web1; }; on_server <<< 'cd /srv/git/app && uptime'",
+    "on_server() { ssh web1; }; cat > note.md <<< 'how to git push'",
+    "note <<< 'how to git push'",
+    // The output of git is not a text that names git.
+    'count() { wc -l; }; git ls-files | count',
+    'check() { grep -c x "$1"; }; git ls-files | while read -r f; do check "$f"; done',
+    'last() { echo "$1 $(git log -1 --format=%cs -- "$1")"; }; git ls-files | while read -r f; do last "$f"; done',
+    // The definition is not a call, and here the text goes to `cat` and to `read`.
+    "usage() { cat <<'EOF'\nhow to git push\nEOF\n}; usage",
+    "log() { date; }; while read -r l; do echo \"$l\"; done <<< 'how to git push'",
+    "log() { echo \"$*\"; }; log 'a note about git'; git status",
+  )
+})
+
+describe('git config reads only if the option comes before the name of the key', PARALLEL, () => {
+  denied(
+    'git config core.hooksPath --get',
+    'git config core.hooksPath --list',
+    'git config core.hooksPath --get-all',
+    'git config --global core.hooksPath --get-regexp',
+    "git config core.fsmonitor 'git push origin main; false' -l",
+    "git config core.fsmonitor 'git push origin main; false' -l; git status --short",
+  )
+  passes(
+    'git config --get core.hooksPath',
+    'git config --global --get user.name',
+    'git config --show-origin --get-all remote.origin.fetch',
+    "git config --get-regexp '^alias'",
+    'git config --get core.hooksPath hooks',
+    'git config -l',
+    'git config --list --show-origin',
+    'git config core.hooksPath',
+  )
+})
+
+describe('git symbolic-ref counts every word after -- as an argument', PARALLEL, () => {
+  denied(
+    'git symbolic-ref refs/heads/main -- -x',
+    'git symbolic-ref -- refs/heads/main -x',
+    'git symbolic-ref -q -- HEAD --short',
+    'git symbolic-ref HEAD -- refs/heads/x',
+  )
+  passes(
+    'git symbolic-ref HEAD',
+    'git symbolic-ref -q --short HEAD',
+    'git symbolic-ref -- HEAD',
+    'git symbolic-ref --short -- HEAD',
+  )
+})
+
 // --- When the guard does not understand --------------------------------------
 
 describe('what git-guard cannot read, it denies', PARALLEL, () => {
@@ -1781,6 +1933,81 @@ describe('sabotage.sh', () => {
     copyFileSync(join(REPO, 'LICENSE'), join(PROJECT, 'other.txt'))
     const { status, stderr } = await sabotage('restore', 'other.txt')
     assert.equal(status, 67); assert.ok(stderr.includes(` in ${join(PROJECT, 'two-gates-sabotage')}: `) && stderr.includes('TMPDIR'), stderr)
+  })
+})
+
+describe('sabotage.sh keeps its copies in the git folder', () => {
+  const script = join(PLUGIN, 'scripts/sabotage.sh')
+  const git = (at, ...args) => execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: at, encoding: 'utf8' })
+  const names = (folder) => (existsSync(folder) ? readdirSync(folder) : [])
+  // A repository with `src/x.js` in a commit, and a temporary folder of its own.
+  const setup = (name) => {
+    const at = join(realpathSync(PROJECT), name), tmp = `${at}.tmp`, file = join(at, 'src/x.js')
+    mkdirSync(join(at, 'src'), { recursive: true }); mkdirSync(tmp); writeFileSync(file, 'good\n')
+    git(at, 'init', '-q'); git(at, 'add', '-A'); git(at, 'commit', '-qm', 'x')
+    return {
+      at, tmp, file, store: join(at, '.git/two-gates/sabotage'),
+      write: (now) => writeFileSync(file, now), read: () => readFileSync(file, 'utf8'),
+      run: (command, path = 'src/x.js', env) => run('bash', [script, command, path], '', { TMPDIR: tmp, CLAUDE_PROJECT_DIR: at, ...env }),
+    }
+  }
+
+  it('a temporary folder emptied between backup and restore loses nothing', async () => {
+    const s = setup('emptied')
+    assert.equal((await s.run('backup')).status, 0)
+    s.write('broken\n'); rmSync(s.tmp, { recursive: true }); mkdirSync(s.tmp)
+    const { status, stdout, stderr } = await s.run('restore')
+    assert.equal(status, 0, stderr); assert.equal(s.read(), 'good\n')
+    const [replaced] = names(`${s.store}-replaced`)
+    assert.ok(stdout.includes(`What it held is in ${join(`${s.store}-replaced`, replaced)}\n`), stdout)
+    assert.equal(readFileSync(join(`${s.store}-replaced`, replaced), 'utf8'), 'broken\n')
+    assert.deepEqual(names(s.tmp), [])
+  })
+  it('git status does not show the copies, and only the user can read them', async () => {
+    const s = setup('status')
+    await s.run('backup'); s.write('broken\n'); await s.run('restore'); await s.run('backup')
+    assert.equal((await s.run('backup')).status, 73)
+    for (const folder of [s.store, `${s.store}-replaced`]) {
+      assert.equal(names(folder).length, 1, folder); assert.equal((statSync(folder).mode & 0o777).toString(8), '700')
+    }
+    assert.equal(git(s.at, 'status', '--porcelain', '--untracked-files=all', '--ignored'), '')
+  })
+  it('a worktree has its own copies', async () => {
+    const s = setup('main-tree'), tree = join(s.at, '../side-tree'), file = join(tree, 'src/x.js')
+    git(s.at, 'worktree', 'add', '-q', '-b', 'side', tree)
+    const inTree = (command) => s.run(command, 'src/x.js', { CLAUDE_PROJECT_DIR: tree })
+    assert.equal((await inTree('backup')).status, 0)
+    assert.equal(names(join(s.at, '.git/worktrees/side-tree/two-gates/sabotage')).length, 1); assert.deepEqual(names(s.store), [])
+    assert.equal(git(tree, 'status', '--porcelain', '--ignored'), '')
+    writeFileSync(file, 'broken\n'); s.write('work in the main tree\n')
+    assert.equal((await s.run('restore')).status, 67); assert.equal(s.read(), 'work in the main tree\n')
+    assert.equal((await inTree('restore')).status, 0); assert.equal(readFileSync(file, 'utf8'), 'good\n')
+  })
+  it('the place depends on the file, not on the project or on GIT_DIR', async () => {
+    const s = setup('project'), other = setup('other-project')
+    await s.run('backup', other.file, { GIT_DIR: join(s.at, '.git') })
+    assert.deepEqual([names(s.store).length, names(other.store).length], [0, 1])
+    other.write('broken\n'); assert.equal((await s.run('restore', other.file)).status, 0); assert.equal(other.read(), 'good\n')
+  })
+  it('for a file in no repository the copies are in the temporary folder', async () => {
+    const s = setup('with-loose-file'), loose = join(s.at, '../loose.txt'), store = join(s.tmp, 'two-gates-sabotage')
+    writeFileSync(loose, 'good\n')
+    assert.equal((await s.run('backup', loose)).status, 0)
+    assert.deepEqual([names(store).length, names(s.store).length], [1, 0])
+    writeFileSync(loose, 'broken\n'); assert.equal((await s.run('restore', loose)).status, 0)
+    assert.equal(readFileSync(loose, 'utf8'), 'good\n'); assert.equal(names(`${store}-replaced`).length, 1)
+  })
+  it('"no backup" gives the whole path that it looked for, and the folder of the copies', async () => {
+    const s = setup('subfolder'); await s.run('backup'); s.write('broken\n')
+    const { status, stderr } = await run('bash', ['-c', 'cd "$1" && unset CLAUDE_PROJECT_DIR && bash "$2" restore src/x.js', '-', join(s.at, 'src'), script], '', { TMPDIR: s.tmp })
+    assert.equal(status, 67); assert.ok(stderr.startsWith(`restore: no backup of ${join(s.at, 'src/src/x.js')} in ${s.store}: `), stderr)
+    assert.equal(s.read(), 'broken\n'); assert.equal((await s.run('restore')).status, 0)
+  })
+  it('if the folder of the file is gone, the copy is found and kept', async () => {
+    const s = setup('folder-gone'); await s.run('backup'); rmSync(join(s.at, 'src'), { recursive: true })
+    const { status, stderr } = await s.run('restore')
+    assert.notEqual(status, 0); assert.doesNotMatch(stderr, /no backup/); assert.equal(names(s.store).length, 1)
+    mkdirSync(join(s.at, 'src')); assert.equal((await s.run('restore')).status, 0); assert.equal(s.read(), 'good\n')
   })
 })
 

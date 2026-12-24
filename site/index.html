@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two Gates</title>
+<meta name="claude:search" content="Home page of Two Gates, a Claude Code plugin that compares a commit with the diff that was reviewed and waits for a yes. An old computer with an amber screen replays a real session, then becomes a live terminal: you type a git command and the plugin's real guard answers ask, deny or nothing. Below are the answers of the gate, the limits, the install commands and the link to GitHub. A retro terminal playground and plugin landing page.">
+<meta name="theme-color" content="#0a0c0f">
+<meta name="description" content="A Claude Code plugin. Before a commit, a hook says whether it is the diff that was reviewed, and waits for your yes. Try the real guard in the page.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230a0c0f'/%3E%3Crect x='3' y='3' width='4' height='10' fill='none' stroke='%23ffb000' stroke-width='1.2' stroke-dasharray='2 1'/%3E%3Crect x='9' y='3' width='4' height='10' fill='%23ffb000'/%3E%3C/svg%3E">
+<style>
+/* Fonts served by the site itself, under the SIL Open Font License: see fonts/. */
+@font-face {
+  font-family: 'IBM Plex Sans';
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url(fonts/ibm-plex-sans-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Martian Mono';
+  font-style: normal;
+  font-weight: 300 800;
+  font-stretch: 75% 112.5%;
+  font-display: swap;
+  src: url(fonts/martian-mono-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'VT323';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(fonts/vt323-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* Layout: the machine is the page. Hero = one question and one old computer that
+   answers it; everything under it is quiet, in one column of ruled sections.
+   One visual world, dark only, by choice. Boldness lives in the machine. */
+:root {
+  color-scheme: dark;
+  --ink: #0a0c0f;          /* page */
+  --ink-2: #11151a;        /* raised surfaces */
+  --rule: #232a33;         /* hairlines */
+  --paper: #ebe6d8;        /* text */
+  --muted: #8a93a1;        /* secondary text */
+  --amber: #ffb000;        /* accent, phosphor, "ask" */
+  --amber-deep: #9a6a00;
+  --deny: #ff5c3d;
+  --pass: #8fdc6a;
+  --case: #d8d1be;         /* the machine's plastic */
+  --case-2: #b9b09a;
+  --case-3: #8e856f;
+  --case-ink: #3d382c;
+  --crt: #120c02;
+  --f-display: "Martian Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --f-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --f-crt: "VT323", ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+::selection { background: var(--amber); color: #171000; text-shadow: none; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background:
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.045) 1px, transparent 1.5px) 0 0 / 22px 22px,
+    var(--ink);
+  color: var(--paper);
+  font: 400 16px/1.6 var(--f-body);
+  overflow-x: hidden;
+}
+a { color: var(--amber); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 3px; }
+code, kbd { font-family: var(--f-display); font-size: 0.84em; font-stretch: 87%; }
+p code { color: #fff; background: var(--ink-2); border: 1px solid var(--rule); border-radius: 4px; padding: 1px 5px; white-space: nowrap; }
+
+.wrap { max-width: 1180px; margin: 0 auto; padding: 0 18px; }
+@media (min-width: 960px) { .wrap { padding: 0 36px; } }
+
+/* ---------- top ---------- */
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; }
+.mark { font: 700 13px/1 var(--f-display); letter-spacing: 0.14em; color: var(--paper); text-decoration: none; display: inline-flex; align-items: center; gap: 10px; }
+.mark i { display: inline-flex; gap: 3px; }
+.mark i::before, .mark i::after { content: ""; width: 7px; height: 16px; border: 2px solid var(--amber); }
+.mark i::before { border-style: dashed; opacity: 0.75; }
+.mark i::after { background: var(--amber); }
+.top nav { display: flex; gap: 20px; font: 500 12px/1 var(--f-display); letter-spacing: 0.06em; text-transform: uppercase; }
+.top nav a { color: var(--muted); text-decoration: none; padding: 8px 0; }
+.top nav a:hover { color: var(--paper); }
+
+/* ---------- hero ---------- */
+.hero { display: grid; gap: 30px; grid-template-columns: minmax(0, 1fr); padding: 22px 0 64px; }
+@media (min-width: 960px) {
+  .hero { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; padding: 48px 0 96px; }
+}
+.eyebrow { margin: 0 0 18px; font: 500 11.5px/1.4 var(--f-display); letter-spacing: 0.12em; text-transform: uppercase; color: var(--amber); }
+h1 {
+  margin: 0;
+  font: 700 clamp(31px, 8.6vw, 52px)/1.04 var(--f-display);
+  font-stretch: 80%;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+@media (min-width: 960px) { h1 { font-size: clamp(34px, 3.75vw, 52px); } }
+h1 em { font-style: normal; color: var(--amber); }
+.lede { margin: 22px 0 0; max-width: 31em; font-size: 17.5px; line-height: 1.55; color: #cfc9ba; text-wrap: pretty; }
+.facts { display: none; flex-wrap: wrap; gap: 8px; margin: 22px 0 0; padding: 0; list-style: none; }
+@media (min-width: 960px) { .facts { display: flex; } }
+.facts li { font: 500 11px/1 var(--f-display); letter-spacing: 0.06em; color: var(--muted); border: 1px solid var(--rule); border-radius: 99px; padding: 7px 11px; white-space: nowrap; }
+.facts li b { color: var(--paper); font-weight: 600; }
+.actions { display: none; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+@media (min-width: 960px) { .actions { display: flex; } }
+.btn {
+  display: inline-flex; align-items: center; gap: 10px;
+  font: 600 13px/1 var(--f-display); letter-spacing: 0.03em;
+  padding: 14px 18px; border-radius: 6px; text-decoration: none;
+  color: var(--paper); border: 1px solid #3a4350; background: transparent;
+}
+.btn:hover { border-color: var(--paper); }
+.btn.primary { color: #171000; background: var(--amber); border-color: var(--amber); box-shadow: 0 3px 0 var(--amber-deep); }
+.btn.primary:active { transform: translateY(3px); box-shadow: none; }
+.btn svg { width: 17px; height: 17px; fill: currentColor; }
+
+/* ---------- the machine ---------- */
+.demo { min-width: 0; position: relative; }
+/* the light the screen throws on the wall: amber, red on a deny, green when a commit passes */
+.aura { position: absolute; left: 0; right: 0; top: -70px; height: 760px; z-index: -1; pointer-events: none;
+  color: rgba(255, 176, 0, 0.16);
+  background: radial-gradient(ellipse 62% 50% at 50% 50%, currentColor, transparent);
+  transition: color 0.5s ease-out; }
+.aura[data-state="ask"] { color: rgba(255, 176, 0, 0.3); }
+.aura[data-state="deny"] { color: rgba(255, 60, 30, 0.34); transition-duration: 0.08s; }
+.aura[data-state="pass"] { color: rgba(110, 230, 80, 0.24); }
+.machine {
+  position: relative;
+  border-radius: 26px 26px 16px 16px;
+  padding: 0 clamp(11px, 2.6vw, 24px);
+  background:
+    linear-gradient(90deg, rgba(0,0,0,0.10), transparent 6%, transparent 94%, rgba(0,0,0,0.14)),
+    linear-gradient(180deg, #e2dccb 0%, var(--case) 34%, var(--case-2) 100%);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.7),
+    inset 0 -4px 0 rgba(0, 0, 0, 0.2),
+    0 2px 0 #6d6554,
+    0 50px 80px -30px rgba(0, 0, 0, 0.9);
+}
+.machine.jolt { animation: jolt 0.36s linear; }
+@keyframes jolt {
+  0%, 100% { transform: none; }
+  15% { transform: translate(-5px, 2px) rotate(-0.35deg); }
+  35% { transform: translate(5px, -2px) rotate(0.3deg); }
+  55% { transform: translate(-3px, 1px); }
+  75% { transform: translate(2px, 0); }
+}
+.vents { height: clamp(16px, 3.4vw, 26px); margin: 0 12%; opacity: 0.55;
+  background: repeating-linear-gradient(90deg, var(--case-ink) 0 3px, transparent 3px 9px);
+  -webkit-mask: linear-gradient(180deg, transparent 30%, #000 30% 70%, transparent 70%);
+          mask: linear-gradient(180deg, transparent 30%, #000 30% 70%, transparent 70%);
+}
+.bezel {
+  padding: clamp(9px, 2vw, 16px);
+  border-radius: 22px;
+  background: linear-gradient(180deg, #2b2820, #1b1914);
+  box-shadow: inset 0 3px 8px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+.tube {
+  position: relative;
+  border-radius: 16px / 20px;
+  background: radial-gradient(130% 110% at 50% 40%, #1d1303 0%, var(--crt) 55%, #060401 100%);
+  overflow: hidden;
+  isolation: isolate;
+  transform-origin: 50% 50%;
+}
+.tube.off .screen { opacity: 0; }
+.tube.shut .screen { animation: shut 0.34s cubic-bezier(0.6, 0, 0.9, 0.4) both; }
+@keyframes shut {
+  0% { transform: none; filter: none; }
+  55% { transform: scale(1, 0.004); filter: brightness(6); }
+  100% { transform: scale(0, 0.004); filter: brightness(9); }
+}
+.tube.on .screen { animation: power 0.9s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+@keyframes power {
+  0% { transform: scale(1, 0.004); filter: brightness(8); opacity: 1; }
+  35% { transform: scale(1, 0.004); filter: brightness(8); }
+  70% { transform: scale(1, 1); filter: brightness(2.2); }
+  100% { transform: none; filter: none; opacity: 1; }
+}
+.screen {
+  height: 468px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 16px 22px;
+  font: 400 20px/1.14 var(--f-crt);
+  color: var(--amber);
+  text-shadow: 0 0 5px rgba(255, 176, 0, 0.55), 0.6px 0 0 rgba(255, 60, 0, 0.35), -0.6px 0 0 rgba(255, 230, 120, 0.25);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: none;
+}
+.screen::-webkit-scrollbar { display: none; }
+@media (min-width: 960px) { .screen { height: 560px; font-size: 23px; padding: 24px 26px 28px; } }
+.tube.glitch .screen { animation: glitch 0.3s steps(2) both; }
+@keyframes glitch {
+  0% { transform: translateX(-7px) skewX(-4deg); clip-path: inset(0 0 62% 0); }
+  25% { transform: translateX(8px) skewX(3deg); clip-path: inset(38% 0 20% 0); }
+  50% { transform: translateX(-4px); clip-path: inset(70% 0 0 0); }
+  75% { transform: translateX(3px); clip-path: inset(0); }
+  100% { transform: none; clip-path: inset(0); }
+}
+/* everything above the text: scanlines, a slow rolling band, the curve of the glass, the glare */
+.glass { position: absolute; inset: 0; pointer-events: none; z-index: 3;
+  background:
+    linear-gradient(115deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 18%, transparent 32%),
+    repeating-linear-gradient(180deg, transparent 0 2px, rgba(0, 0, 0, 0.26) 2px 3px),
+    radial-gradient(120% 100% at 50% 45%, transparent 52%, rgba(0, 0, 0, 0.6) 100%);
+  box-shadow: inset 0 0 0 2px #050300, inset 0 0 38px 8px rgba(0, 0, 0, 0.85);
+  border-radius: inherit;
+}
+.band { position: absolute; left: 0; right: 0; top: 0; height: 22%; pointer-events: none; z-index: 2;
+  background: linear-gradient(180deg, transparent, rgba(255, 190, 60, 0.055) 45%, transparent);
+  animation: roll 7.5s linear infinite; }
+@keyframes roll { from { transform: translateY(-110%); } to { transform: translateY(560%); } }
+.flash { position: absolute; inset: 0; pointer-events: none; z-index: 2; opacity: 0; }
+.flash.deny { background: radial-gradient(circle at 50% 50%, rgba(255, 60, 30, 0.55), rgba(255, 40, 20, 0.15)); animation: flash 0.5s ease-out; }
+.flash.pass { background: radial-gradient(circle at 50% 60%, rgba(120, 255, 90, 0.35), transparent 75%); animation: flash 0.7s ease-out; }
+.flash.ask { background: radial-gradient(circle at 50% 60%, rgba(255, 190, 40, 0.3), transparent 75%); animation: flash 0.6s ease-out; }
+@keyframes flash { from { opacity: 1; } to { opacity: 0; } }
+
+.line { margin: 0; animation: afterglow 0.4s ease-out; }
+@keyframes afterglow { from { filter: brightness(2.4) blur(0.6px); } to { filter: none; } }
+.line.cmd { margin-top: 13px; }
+.line.note { color: var(--amber-deep); text-shadow: none; margin-top: 13px; }
+.line.boot { color: #d99a10; }
+.line.out { color: #ffd98a; }
+.line.out.pass { color: var(--pass); text-shadow: 0 0 6px rgba(143, 220, 106, 0.5); }
+.line.after { color: var(--amber-deep); text-shadow: none; }
+.who { color: var(--amber-deep); text-shadow: none; }
+.who.you { color: #fff3d1; text-shadow: 0 0 6px rgba(255, 243, 209, 0.5); }
+.screen code { font: inherit; color: #fff3d1; background: none; border: 0; padding: 0; white-space: inherit; }
+.big { display: block; font-size: 2.1em; line-height: 0.95; letter-spacing: 0.02em; margin: 2px 0 6px; color: #ffcc55; }
+
+.gate { margin: 8px 0 0; border: 2px solid var(--c); color: var(--c); display: grid; animation: slam 0.22s cubic-bezier(0.2, 1.4, 0.4, 1) both; transform-origin: 50% 0; }
+@keyframes slam { from { transform: scaleY(0.05); opacity: 0.2; } to { transform: none; opacity: 1; } }
+.gate .bar { display: flex; align-items: center; gap: 10px; padding: 1px 9px 2px; color: var(--crt); text-shadow: none; text-transform: uppercase; letter-spacing: 0.08em; background: var(--c); }
+.gate .bar b { font-weight: 400; color: var(--crt); }
+.gate .bar i { flex: 1; height: 0.6em; background: repeating-linear-gradient(-45deg, var(--crt) 0 6px, transparent 6px 12px); opacity: 0.85; }
+.gate.waiting .bar i { animation: stripes 0.6s linear infinite; }
+@keyframes stripes { to { background-position: 17px 0; } }
+.gate .body { padding: 7px 10px 9px; display: grid; gap: 1px; }
+.gate.ask { --c: var(--amber); }
+.gate.deny { --c: var(--deny); text-shadow: 0 0 6px rgba(255, 92, 61, 0.55); }
+.gate.deny code { color: #ffd6cc; }
+.gate.deny .bar b, .gate.ask .bar b { text-shadow: none; }
+.gate .verdict { color: #fff3d1; }
+.gate.different .verdict { color: var(--crt); background: var(--amber); text-shadow: none; padding: 0 5px; animation: blinkbg 0.9s steps(1) 3; }
+@keyframes blinkbg { 50% { background: transparent; color: var(--amber); } }
+
+.cursor { display: inline-block; width: 0.55em; height: 0.86em; margin-left: 1px; vertical-align: -0.06em; background: currentColor; animation: blink 1.05s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+.live { display: flex; align-items: baseline; margin-top: 13px; }
+.live label { flex: none; }
+.live input {
+  flex: 1; min-width: 0;
+  font: inherit; color: #fff3d1; text-shadow: inherit; caret-color: var(--amber);
+  background: transparent; border: 0; outline: 0; padding: 0; margin: 0;
+}
+.live input { caret-shape: block; }
+.live input::placeholder { color: var(--amber-deep); opacity: 1; text-shadow: none; }
+
+/* the deck under the screen */
+.plate { margin: 9px 0 0; text-align: center; font: 700 9.5px/1 var(--f-display); letter-spacing: 0.28em; color: #a59c85; text-shadow: 0 1px 0 rgba(255, 255, 255, 0.75), 0 -1px 0 rgba(0, 0, 0, 0.25); }
+.plate span { letter-spacing: 0.12em; font-weight: 500; }
+.deck { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 14px; align-items: center; padding: 11px 3px 15px; color: var(--case-ink); font: 600 10.5px/1.2 var(--f-display); letter-spacing: 0.1em; text-transform: uppercase; }
+.readout { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; min-width: 0; }
+.lamps { display: flex; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.lamps li { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.lamp { width: 12px; height: 12px; border-radius: 50%; background: #4a4436; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.7), 0 1px 0 rgba(255, 255, 255, 0.5); }
+.lamp.hollow { background: transparent; border: 2px dashed var(--case-ink); box-shadow: none; }
+#lamp2[data-state="ask"] { background: #ffb000; box-shadow: 0 0 12px 3px rgba(255, 176, 0, 0.95), inset 0 -2px 2px rgba(0,0,0,0.2); animation: pulse 0.9s ease-in-out infinite; }
+#lamp2[data-state="deny"] { background: #ff3b1f; box-shadow: 0 0 12px 3px rgba(255, 59, 31, 0.95); }
+#lamp2[data-state="pass"] { background: #4fd13a; box-shadow: 0 0 12px 3px rgba(79, 209, 58, 0.95); }
+@keyframes pulse { 50% { box-shadow: 0 0 4px 1px rgba(255, 176, 0, 0.6); } }
+.tally { display: flex; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.tally li { display: flex; align-items: center; gap: 5px; padding: 3px 7px 3px 6px; border-radius: 4px; background: #17140e; box-shadow: inset 0 1px 3px #000, 0 1px 0 rgba(255, 255, 255, 0.45); color: #8d8672; font-weight: 500; letter-spacing: 0.06em; }
+.tally b { font: 400 19px/0.9 var(--f-crt); letter-spacing: 0.04em; min-width: 2ch; text-align: right; }
+.tally .t-ask b { color: var(--amber); text-shadow: 0 0 6px rgba(255, 176, 0, 0.7); }
+.tally .t-deny b { color: var(--deny); text-shadow: 0 0 6px rgba(255, 92, 61, 0.7); }
+.tally .t-pass b { color: var(--pass); text-shadow: 0 0 6px rgba(143, 220, 106, 0.7); }
+.keys { display: flex; gap: 8px; margin-left: auto; }
+.switch { display: inline-flex; align-items: center; gap: 8px; font: inherit; letter-spacing: inherit; text-transform: inherit; color: var(--case-ink); background: none; border: 0; padding: 6px 2px; cursor: pointer; }
+.switch .knob { position: relative; width: 30px; height: 16px; border-radius: 9px; background: #17140e; box-shadow: inset 0 1px 3px #000, 0 1px 0 rgba(255, 255, 255, 0.5); }
+.switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(180deg, #f3eede, #b9b09a); transition: transform 0.12s; }
+.switch[aria-pressed="true"] .knob { background: #3a2a00; }
+.switch[aria-pressed="true"] .knob::after { transform: translateX(14px); background: linear-gradient(180deg, #ffd66b, #ffb000); box-shadow: 0 0 8px rgba(255, 176, 0, 0.9); }
+.key {
+  font: 700 12px/1 var(--f-display); letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--case-ink);
+  min-width: 44px; height: 44px; padding: 0 12px;
+  border: 0; border-radius: 7px;
+  background: linear-gradient(180deg, #f3eede, #cfc7b2);
+  box-shadow: 0 4px 0 var(--case-3), 0 5px 0 #5f5847, inset 0 1px 0 #fff;
+  cursor: pointer;
+  transition: transform 0.05s, box-shadow 0.05s;
+}
+.key:active, .key.down { transform: translateY(4px); box-shadow: 0 0 0 var(--case-3), 0 1px 0 #5f5847, inset 0 1px 0 #fff; }
+.key.lit { background: linear-gradient(180deg, #ffd66b, #ffb000); box-shadow: 0 4px 0 #a06e00, 0 5px 0 #5f4200, inset 0 1px 0 #fff3c4, 0 0 18px rgba(255, 176, 0, 0.75); }
+.key.lit.down { transform: translateY(4px); box-shadow: 0 0 0 #a06e00, 0 1px 0 #5f4200, 0 0 18px rgba(255, 176, 0, 0.75); }
+.key.wide { font-weight: 600; font-size: 10.5px; }
+.base { width: 46%; height: 16px; margin: 0 auto; background: linear-gradient(180deg, #7d7562, var(--case-2)); border-radius: 0 0 12px 12px; box-shadow: inset 0 8px 8px -4px rgba(0, 0, 0, 0.6); }
+
+.try { margin: 22px 0 0; }
+.try h2 { margin: 0 0 10px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.chip {
+  font: 500 12px/1.2 var(--f-display); font-stretch: 85%;
+  color: var(--paper); background: var(--ink-2);
+  border: 1px solid var(--rule); border-radius: 5px;
+  padding: 9px 10px; cursor: pointer; text-align: left;
+}
+.chip:hover { border-color: var(--amber); color: #fff; }
+.chip[data-result] { padding-left: 24px; position: relative; }
+.chip[data-result]::before { content: ""; position: absolute; left: 9px; top: 50%; width: 7px; height: 7px; margin-top: -3.5px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 6px currentColor; color: var(--amber); }
+.chip[data-result="deny"]::before { background: var(--deny); color: var(--deny); }
+.chip[data-result="pass"]::before { background: var(--pass); color: var(--pass); }
+.caption { margin: 16px 0 0; font-size: 13.5px; line-height: 1.55; color: var(--muted); max-width: 46em; }
+.caption b { color: var(--paper); font-weight: 500; }
+
+/* ---------- sections ---------- */
+section.block { border-top: 1px solid var(--rule); padding: 44px 0 52px; display: grid; gap: 22px 56px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 960px) { section.block { grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); padding: 64px 0 76px; } }
+h2 { margin: 0; font: 600 11.5px/1.5 var(--f-display); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+.block h2 span { display: block; color: var(--amber); }
+.block h3 { margin: 0 0 6px; font: 600 clamp(22px, 5vw, 30px)/1.15 var(--f-display); font-stretch: 80%; letter-spacing: -0.03em; text-wrap: balance; }
+.prose { max-width: 40em; margin: 0; color: #cfc9ba; }
+.prose + .prose { margin-top: 12px; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 26px; min-width: 0; }
+
+.answers { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); margin: 0; padding: 0; list-style: none; }
+.answers li { display: grid; grid-template-rows: auto 1fr; gap: 12px; min-width: 0; }
+.mini {
+  margin: 0; padding: 12px 13px 13px; min-height: 104px; box-shadow: inset 0 0 22px rgba(0, 0, 0, 0.8), 0 0 0 3px #1b1914, 0 0 0 4px #33302a;
+  font: 400 18px/1.14 var(--f-crt); white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--crt); border-radius: 8px; border: 1px solid #2a1f08;
+  color: var(--amber); text-shadow: 0 0 5px rgba(255, 176, 0, 0.45);
+  background-image: repeating-linear-gradient(180deg, transparent 0 2px, rgba(0, 0, 0, 0.22) 2px 3px);
+}
+.mini code { font: inherit; color: #fff3d1; }
+.mini.deny code { color: #ffd6cc; }
+.mini.deny { color: var(--deny); text-shadow: 0 0 5px rgba(255, 92, 61, 0.45); border-color: #3a140c; }
+.answers p { margin: 0; font-size: 15px; color: #cfc9ba; }
+.answers strong { display: block; font: 600 12px/1.4 var(--f-display); letter-spacing: 0.08em; text-transform: uppercase; color: var(--paper); margin-bottom: 3px; }
+
+.gates { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); margin: 0; padding: 0; list-style: none; }
+.gates li { padding: 18px 18px 20px; border-radius: 8px; }
+.gates .g1 { border: 1.5px dashed #3a4350; }
+.gates .g2 { border: 1.5px solid var(--amber); background: linear-gradient(180deg, rgba(255, 176, 0, 0.07), transparent 60%), var(--ink-2); }
+.gates h4 { margin: 0 0 8px; font: 600 19px/1.2 var(--f-display); font-stretch: 80%; letter-spacing: -0.02em; }
+.gates p { margin: 0; font-size: 15px; color: #cfc9ba; }
+.kind { display: block; margin-bottom: 10px; font: 600 10.5px/1.3 var(--f-display); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+.g2 .kind { color: var(--amber); }
+
+.figures { display: grid; gap: 22px 28px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); margin: 0; padding: 0; list-style: none; }
+.figures b { display: block; font: 700 clamp(40px, 9vw, 58px)/1 var(--f-display); font-stretch: 75%; letter-spacing: -0.04em; color: var(--paper); font-variant-numeric: tabular-nums; }
+.figures span { display: block; margin-top: 8px; font-size: 14.5px; color: var(--muted); max-width: 22em; }
+
+.parts { width: 100%; border-collapse: collapse; font-size: 15px; }
+.parts th, .parts td { text-align: left; vertical-align: top; padding: 11px 0; border-top: 1px solid var(--rule); }
+.parts tr:first-child th, .parts tr:first-child td { border-top: 0; padding-top: 0; }
+.parts th { font: 500 13px/1.6 var(--f-display); font-stretch: 85%; color: var(--amber); white-space: nowrap; padding-right: 20px; width: 1%; }
+.parts td { color: #cfc9ba; }
+.parts td small { font: 600 10px/1 var(--f-display); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--rule); border-radius: 3px; padding: 2px 5px; margin-right: 8px; vertical-align: 1px; }
+
+.limits { margin: 0; padding: 0; list-style: none; display: grid; gap: 0; max-width: 46em; }
+.limits li { padding: 12px 0 12px 26px; border-top: 1px solid var(--rule); position: relative; color: #cfc9ba; font-size: 15.5px; }
+.limits li:first-child { border-top: 0; padding-top: 0; }
+.limits li::before { content: "×"; position: absolute; left: 2px; font: 600 15px/1.6 var(--f-display); color: var(--deny); }
+.limits li:first-child::before { top: 0; }
+
+.install { background: var(--ink-2); border: 1px solid var(--rule); border-radius: 8px; max-width: 46em; }
+.install pre { margin: 0; padding: 16px 18px; overflow-x: auto; font: 400 13px/1.8 var(--f-display); font-stretch: 85%; color: var(--paper); }
+.install .ps { color: var(--amber-deep); user-select: none; }
+.copy { display: block; width: 100%; font: 600 11.5px/1 var(--f-display); letter-spacing: 0.1em; text-transform: uppercase; color: var(--amber); background: transparent; border: 0; border-top: 1px solid var(--rule); padding: 14px 18px; text-align: left; cursor: pointer; }
+.copy:hover { background: rgba(255, 176, 0, 0.07); }
+
+footer { border-top: 1px solid var(--rule); padding: 26px 0 48px; display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; font-size: 13.5px; color: var(--muted); }
+footer a { color: var(--muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .cursor, .band, .gate, .gate.waiting .bar i, #lamp2[data-state="ask"], .gate.different .verdict { animation: none; }
+  .tube.on .screen, .tube.shut .screen, .tube.glitch .screen, .machine.jolt, .flash, .line { animation: none; }
+  .aura { transition: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <a class="mark" href="#top" aria-label="Two Gates"><i aria-hidden="true"></i>TWO GATES</a>
+    <nav aria-label="Page">
+      <a href="#limits">Limits</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/G-DEV-82/two-gates">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="h-hero">
+      <div class="pitch">
+        <p class="eyebrow">A plugin for Claude Code</p>
+        <h1 id="h-hero">Is this commit <em>the diff that was&nbsp;reviewed?</em></h1>
+        <p class="lede">Claude Code writes fast. One more edit can slip in between the review and the commit, and nobody sees it. Two Gates does. It stops the commit, says SAME or DIFFERENT, and waits for a yes.</p>
+        <ul class="facts" id="facts" aria-label="Facts"></ul>
+        <div class="actions">
+          <a class="btn primary" href="#install">Install</a>
+          <a class="btn" href="https://github.com/G-DEV-82/two-gates">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.72 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.19c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
+            Read the source
+          </a>
+        </div>
+      </div>
+
+      <div class="demo">
+        <div class="aura" id="aura" aria-hidden="true"></div>
+        <div class="machine" id="machine">
+          <div class="vents" aria-hidden="true"></div>
+          <div class="bezel">
+            <div class="tube off" id="tube">
+              <div class="screen" id="screen" role="log" aria-label="Terminal"></div>
+              <div class="band" aria-hidden="true"></div>
+              <div class="flash" id="flash" aria-hidden="true"></div>
+              <div class="glass" aria-hidden="true"></div>
+            </div>
+          </div>
+          <p class="plate" aria-hidden="true">TWO GATES <span id="plate-v"></span></p>
+          <div class="deck">
+            <ul class="tally" aria-label="Your tries">
+              <li class="t-ask">ask <b id="n-ask">0</b></li>
+              <li class="t-deny">deny <b id="n-deny">0</b></li>
+              <li class="t-pass">pass <b id="n-pass">0</b></li>
+            </ul>
+            <button class="switch" id="snd" type="button" aria-pressed="false"><span class="knob" aria-hidden="true"></span>Sound</button>
+            <ul class="lamps">
+              <li><span class="lamp hollow" aria-hidden="true"></span>Gate 1</li>
+              <li><span class="lamp" id="lamp2" data-state="idle" aria-hidden="true"></span>Gate 2</li>
+            </ul>
+            <div class="keys">
+              <button class="key" id="key-y" type="button" aria-label="Yes">Y</button>
+              <button class="key" id="key-n" type="button" aria-label="No">N</button>
+              <button class="key wide" id="key-mode" type="button">Skip</button>
+            </div>
+          </div>
+        </div>
+        <div class="base" aria-hidden="true"></div>
+
+        <div class="try">
+          <h2 id="h-try">Try to get one past it</h2>
+          <ul class="chips" id="chips" aria-labelledby="h-try"></ul>
+        </div>
+        <p class="caption" id="caption"></p>
+      </div>
+    </section>
+
+    <section class="block" aria-labelledby="h-answers">
+      <h2 id="h-answers"><span>01</span>What the gate says</h2>
+      <div class="stack">
+        <div>
+          <h3>It answers before git writes anything.</h3>
+          <p class="prose">When Claude calls <code>git commit</code>, the hook gets there first. It takes what is about to be committed, holds it against the diff that was recorded, file by file, and puts the result into the question you are asked.</p>
+        </div>
+        <ul class="answers">
+          <li><pre class="mini" id="a-same"></pre><p><strong>Same</strong>The commit is the recorded diff, file for file. If the code is the one at the end of the review, say yes.</p></li>
+          <li><pre class="mini" id="a-different"></pre><p><strong>Different</strong>Something changed after the diff was recorded. The gate names the files, so you know what was not reviewed.</p></li>
+          <li><pre class="mini" id="a-not"></pre><p><strong>Not compared</strong>Sometimes it cannot compare. It says so, asks anyway, and a second hook checks the real commit afterwards.</p></li>
+          <li><pre class="mini deny" id="a-deny"></pre><p><strong>Denied</strong>Anything it recognises as git and does not find on its short list is refused, and it says why.</p></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="block" aria-labelledby="h-why">
+      <h2 id="h-why"><span>02</span>Why it exists</h2>
+      <div class="stack">
+        <h3>I started with a list of forbidden commands. It was bypassed nine times.</h3>
+        <div>
+          <p class="prose">A list like that needs one rule for every way to write a command, and there is always one more way.</p>
+          <p class="prose">Permission rules alone did not hold either. When I tried them in auto mode, a plain <code>git push</code> asked. But <code>git -C . push</code> and <code>bash -c 'git push'</code> ran without asking.</p>
+          <p class="prose">So I turned the guard around. It now has a short list of what is allowed: reading, staging, new branches, and a plain commit or push that asks first. Every other git command it recognises is denied, and it says why.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" aria-labelledby="h-gates">
+      <h2 id="h-gates"><span>03</span>The two gates</h2>
+      <ol class="gates">
+        <li class="g1">
+          <span class="kind">Gate 1 · a convention</span>
+          <h4>The plan</h4>
+          <p>Before any code, Claude measures, writes a plan and waits. Nothing enforces this gate. It is a habit, and plan mode in the example settings helps to keep it.</p>
+        </li>
+        <li class="g2">
+          <span class="kind">Gate 2 · a hook</span>
+          <h4>The diff</h4>
+          <p>When the code is done, the whole diff goes into a file and is recorded under a six-character code. A second Claude, in a separate chat, checks it: it runs the tests and tries to break the result. Its verdict ends with the code. The commit prompt shows a code too. If the two match and the gate says SAME, I say yes.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="block" aria-labelledby="h-proof">
+      <h2 id="h-proof"><span>04</span>Evidence</h2>
+      <ul class="figures">
+        <li><b id="f-tests"></b><span>tests for the guards and scripts. CI runs them on every push.</span></li>
+        <li><b id="f-lines"></b><span>lines in <code>git-guard.mjs</code>. No dependencies, no network.</span></li>
+        <li><b>15/15</b><span>eval runs where the right skill fired, and 0 of 3 in the control. That is all they measure.</span></li>
+      </ul>
+    </section>
+
+    <section class="block" aria-labelledby="h-parts">
+      <h2 id="h-parts"><span>05</span>In the box</h2>
+      <table class="parts">
+        <tbody>
+          <tr><th scope="row">git-guard</th><td><small>hook</small>Gate 2. Asks, denies, and says if a commit is the recorded diff.</td></tr>
+          <tr><th scope="row">after-commit</th><td><small>hook</small>Checks the real commit, after it is made.</td></tr>
+          <tr><th scope="row">file-guard</th><td><small>hook</small>Stops edits to the files of the gate, and to the paths you protect.</td></tr>
+          <tr><th scope="row">premise-check</th><td><small>skill</small>Stops the run if the repository is not in the expected state.</td></tr>
+          <tr><th scope="row">sabotage</th><td><small>skill</small>Proves that a check can fail: breaks a file, expects red, restores it.</td></tr>
+          <tr><th scope="row">gate-diff</th><td><small>skill</small>Writes the complete diff with a short code, and records it.</td></tr>
+          <tr><th scope="row">fresh-review</th><td><small>skill</small>Compares diff and plan, in a subagent.</td></tr>
+          <tr><th scope="row">run-artifacts</th><td><small>skill</small>Closes a run with plan, report and diff, then stops.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="block" id="limits" aria-labelledby="h-limits">
+      <h2 id="h-limits"><span>06</span>Limits</h2>
+      <div class="stack">
+        <h3>It is for carelessness. Someone with a shell gets through.</h3>
+        <ul class="limits">
+          <li>The code comes from the files, not from the text of the diff file. A diff file altered on purpose gets past it.</li>
+          <li>Git inside a script, <code>make</code> or <code>npm version</code> goes straight past it. Type <code>make deploy</code> in the terminal above and watch it pass.</li>
+          <li>It reads git commands, not files. <code>rm -rf .git</code> passes too.</li>
+          <li>MCP tools, shell aliases, <code>gh</code> and PowerShell are invisible to it.</li>
+          <li><code>/ship</code> makes its own commits and pushes, and no tool hook sees them.</li>
+          <li>It has only been tested on Linux, in the terminal.</li>
+        </ul>
+        <p class="prose">If a push must never happen, that is a job for branch protection. <a href="https://github.com/G-DEV-82/two-gates#limits">The README has the full list</a>.</p>
+      </div>
+    </section>
+
+    <section class="block" id="install" aria-labelledby="h-install">
+      <h2 id="h-install"><span>07</span>Install</h2>
+      <div class="stack">
+        <div class="install">
+          <pre id="install-text"><span class="ps">$ </span>claude plugin marketplace add G-DEV-82/two-gates
+<span class="ps">$ </span>claude plugin install two-gates@two-gates --scope project</pre>
+          <button class="copy" id="copy" type="button">Copy the two commands</button>
+        </div>
+        <p class="prose">You need Node 22 or later, git, and Claude Code 2.1.314 or later. Then copy the <code>ask</code> rules from the examples folder: they keep working even with the plugin off. MIT licence.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Built by GCG with Claude Code.</span>
+    <a href="https://github.com/G-DEV-82/two-gates">github.com/G-DEV-82/two-gates</a>
+  </footer>
+</div>
+
+<script src="data.js"></script>
+<script src="guard-runner.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

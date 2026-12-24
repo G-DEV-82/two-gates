@@ -28,7 +28,13 @@ deny: Gate 2 (git-guard): `git reset` is
       not on the allowlist. [...]
 ```
 
-Real answers of its hook, wrapped; `[...]` marks a cut.
+Real answers of its hook, wrapped; `[...]` marks a cut. See it answer your own commands on the [live page](https://g-dev-82.github.io/two-gates/).
+
+## Use
+
+1. When the code is done, type `/two-gates:gate-diff /tmp/review.diff`. It writes the whole diff, with the code in its first line.
+2. Have that file reviewed, by another chat or by `/two-gates:fresh-review <plan> /tmp/review.diff`. The verdict ends with the code.
+3. Ask Claude to commit. Say yes if the prompt says SAME, with that code.
 
 ## How I work
 
@@ -41,15 +47,15 @@ The code protects against mistakes, such as an edit after the review. It is comp
 
 ## What is inside
 
-- `premise-check` stops the run if the repository is not in the expected state.
+- `premise-check` tells Claude to stop if the repository is not in the expected state.
 - `sabotage` proves that a check can fail: it breaks a file, expects red, restores the file.
 - `gate-diff` writes the complete diff with its code, and records it.
 - `fresh-review` compares diff and plan, in a subagent that has not seen the conversation.
 - `run-artifacts` closes a run with plan, report and diff, then stops.
 
-The hooks run local Node scripts. They send nothing anywhere, and keep their record in the `.git` folder. The script of `sabotage` keeps its copies in the temporary folder.
+The hooks run local Node scripts. They send nothing anywhere. Their record, and the copies that `sabotage` makes, stay in the `.git` folder. To compare, they copy the index and the changed files to the temporary folder, and delete them after.
 
-- `git-guard`, before every Bash and Monitor call: asks on a plain `git commit`, `push`, `merge`, `pull --ff-only` or `pull --no-rebase`, and denies any other git command it recognises that is not on its list. From Monitor it denies the plain forms too.
+- `git-guard`, before every Bash and Monitor call: asks on a plain `git commit`, `push`, `merge`, `pull --ff-only` or `pull --no-rebase`, and denies any other git command it recognises that is not on its list. Plain means alone in its call. From the Monitor tool it denies the plain forms too.
 - `after-commit`, after every Bash call: if it was a `git commit`, checks that the real commit is the one approved or, if it was not compared before the yes, compares it with the recorded diff.
 - `file-guard`, before every edit: denies changes to the files of the gate, to the git configuration, also yours, and to the files and folders in `.claude/protected-paths.txt`.
 
@@ -59,12 +65,12 @@ The hooks run local Node scripts. They send nothing anywhere, and keep their rec
 
 I tried the `ask` rules of [examples/settings.json](examples/settings.json) live, without the plugin. A plain `git push` asked in Manual, `auto` and `bypassPermissions` mode. In the last two, `git -C . push` and `bash -c 'git push'` ran without asking. So did `git reset --hard HEAD~1`, but my request named these commands, and in `auto` that can lift a block. A rule [matches the text of a command](https://code.claude.com/docs/en/permissions#bash-rule-limits), so each form needs its own. That is why the guard has a list of what is allowed: its first version, a list of what is forbidden, was bypassed nine times.
 
-To really block a push, use branch protection.
+If you commit first and have that commit reviewed, its hash answers the same question, and you need no plugin. Two Gates is for those who review before the commit. To really block a push, use branch protection.
 
 ## Evidence
 
-- **Tests**: 1593 for the guards and scripts, also in CI.
-- **Evals**: six cases, three runs each (23 December 2026, `claude-sonnet-5-6`, Claude Code 2.1.357). The right skill fired 15 times out of 15, and none in the 3 control runs, after I rewrote one description that had fired once in 6. They measure only whether a skill fires, not the quality of the work. [Details](evals/RESULTS.md).
+- **Tests**: 1730 for the guards and scripts, also in CI.
+- **Evals**: six cases, three runs each (24 December 2026, `claude-sonnet-5-6`, Claude Code 2.1.358). The right skill fired 15 times out of 15, and none in the 3 control runs, after I rewrote one description that had fired once in 6. They measure only whether a skill fires, not the quality of the work. [Details](evals/RESULTS.md).
 - **Use**: two private projects, an online shop before launch and a trading system, now paused.
 
 ## Install
@@ -74,7 +80,9 @@ claude plugin marketplace add G-DEV-82/two-gates
 claude plugin install two-gates@two-gates --scope project
 ```
 
-Needs Node 22 or later, git, and Claude Code 2.1.295 or later, where a failing hook can block the command. With git older than 2.41, a text marked `-diff` stays unreadable in the diff. Then copy the `ask` rules from [examples/](examples): they work even with the plugin off.
+Needs Node 22 or later, git, and Claude Code 2.1.314 or later, where hooks also see the commands of Monitor. With git older than 2.41, a text marked `-diff` stays unreadable in the diff.
+
+After the install, copy the `ask` rules from [examples/](examples): they work even with the plugin off.
 
 ## Limits
 
@@ -88,11 +96,14 @@ Needs Node 22 or later, git, and Claude Code 2.1.295 or later, where a failing h
 **What it does not see**
 - A command held in a variable or produced by `$(...)` and passed to another program: `g='git push'; ssh host "$g"`. Nor a text that the shell expands twice, as with `${x@P}`, `PS4` or arithmetic.
 - Git started by `make`, `npm version` or a script saved in a file, or named inside a longer argument of a program that is not on its list, as in `prog --cmd='git push'`; or git copied under another name.
+- Some other programs that run a text or another program: `irb`, `vim`, `awk -f -`, `e` in `sed`, `bun run`. And names or syntax composed or encoded on purpose: `$a$b push`, `g[i]t`, base64.
 - MCP tools (the example settings ask for a server named `github`), aliases such as `gp`, `gh`, the PowerShell tool, and shell commands embedded in skills (the example settings turn those off).
-- Files: `rm -rf .git` and `git restore .` pass. It does not follow a `cd` into another repository.
+- `/ship` and `/steward`: the commits and pushes that Claude Code makes itself [run no tool hooks](https://code.claude.com/docs/en/ship-command#permission-rules-and-hooks-that-apply-to-%2Fship-and-%2Fsteward).
+- Files: `rm -rf .git`, `git restore .` and `git checkout -- .` pass. It does not notice that a `cd` has moved to another repository.
 
 **What it gets in the way of**
-- `git reset`, `clone`, a plain `pull` and heredoc commit messages are denied. A merge or a pull asks, NOT COMPARED.
+- Claude can no longer write `git add -A && git commit -m x`: they are two calls. `git reset`, `rebase`, `cherry-pick`, `tag`, `mv`, `rm`, `clone`, `stash drop`, writing with `git config`, a plain `pull` and heredoc commit messages are denied: you run them in your own terminal. A merge or a pull asks, NOT COMPARED.
+- Python or Node code written in the command is denied if it reads what git prints: `git log | python3 -c "..."`.
 - `protected-paths.txt` takes files and folders, not patterns: a line such as `*.pem` stops every edit until you correct it. List there other files that run code at a commit, such as `.pre-commit-config.yaml`, `lefthook.yml` or your `core.hooksPath` folder.
 
 Tested on Linux, in the terminal. Not tested on macOS, Windows or in VS Code.
