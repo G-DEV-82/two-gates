@@ -36,6 +36,12 @@ Real answers of its hook, wrapped; `[...]` marks a cut. See it answer your own c
 2. Have that file reviewed, by another chat or by `/two-gates:fresh-review <plan> /tmp/review.diff`. The verdict ends with the code.
 3. Ask Claude to commit. Say yes if the prompt says SAME, with that code.
 
+You can also just ask Claude, for example:
+
+- "Prove that the test for the discount can fail." It breaks the code, expects red and restores it (`sabotage`).
+- "Write the diff of this work to /tmp/review.diff." It writes and records the diff, with its code (`gate-diff`).
+- "Compare /tmp/review.diff with the plan in PLAN.md, with fresh eyes." A subagent that has not seen the conversation does it (`fresh-review`).
+
 ## How I work
 
 Claude Code writes the code. A second Claude, in a separate chat, checks each plan and each diff: it runs the tests and tries to break the result. I decide what to build, carry the prompts between the two, and give every yes.
@@ -107,5 +113,7 @@ After the install, copy the `ask` rules from [examples/](examples): they work ev
 - `protected-paths.txt` takes files and folders, not patterns: a line such as `*.pem` stops every edit until you correct it. List there other files that run code at a commit, such as `.pre-commit-config.yaml`, `lefthook.yml` or your `core.hooksPath` folder.
 
 Tested on Linux, in the terminal. Not tested on macOS, Windows or in VS Code.
+
+Bugs and questions: [issues](https://github.com/G-DEV-82/two-gates/issues).
 
 Built by GCG with Claude Code.
