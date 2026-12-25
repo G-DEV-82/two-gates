@@ -1,7 +1,7 @@
 {
   "name": "two-gates",
   "displayName": "Two Gates",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Before you say yes to a commit, it tells you if it is the diff that was reviewed. A hook compares a plain git commit with the recorded diff and asks. It also asks before a plain push, a merge or a safe pull, and denies any other git command it recognises that is not on its list. Five skills help with the plan, the checks and the review. The README lists its limits.",
   "author": {
     "name": "GCG",

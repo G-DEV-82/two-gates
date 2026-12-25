@@ -34,7 +34,7 @@ Real answers of its hook, wrapped; `[...]` marks a cut. See it answer your own c
 
 1. When the code is done, type `/two-gates:gate-diff /tmp/review.diff`. It writes the whole diff, with the code in its first line.
 2. Have that file reviewed, by another chat or by `/two-gates:fresh-review <plan> /tmp/review.diff`. The verdict ends with the code.
-3. Ask Claude to commit. Say yes if the prompt says SAME, with that code.
+3. Ask Claude to commit. Say yes if the prompt says SAME, with that code. In the Claude app on a phone, tap "Show details" on the request: the answer is there, not in view.
 
 You can also just ask Claude, for example:
 
@@ -112,7 +112,7 @@ After the install, copy the `ask` rules from [examples/](examples): they work ev
 - Python or Node code written in the command is denied if it reads what git prints: `git log | python3 -c "..."`.
 - `protected-paths.txt` takes files and folders, not patterns: a line such as `*.pem` stops every edit until you correct it. List there other files that run code at a commit, such as `.pre-commit-config.yaml`, `lefthook.yml` or your `core.hooksPath` folder.
 
-Tested on Linux, in the terminal. Not tested on macOS, Windows or in VS Code.
+Tested on Linux, in the terminal and from the Claude app on Android. Not tested on macOS, Windows or in VS Code.
 
 Bugs and questions: [issues](https://github.com/G-DEV-82/two-gates/issues).
 
